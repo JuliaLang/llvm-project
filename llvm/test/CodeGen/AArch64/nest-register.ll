@@ -6,7 +6,7 @@
 define i8* @nest_receiver(i8* nest %arg) nounwind {
 ; CHECK-LABEL: nest_receiver:
 ; CHECK-NEXT: // %bb.0:
-; CHECK-NEXT: mov x0, x18
+; CHECK-NEXT: mov x0, x15
 ; CHECK-NEXT: ret
 
   ret i8* %arg
@@ -14,7 +14,7 @@ define i8* @nest_receiver(i8* nest %arg) nounwind {
 
 define i8* @nest_caller(i8* %arg) nounwind {
 ; CHECK-LABEL: nest_caller:
-; CHECK: mov x18, x0
+; CHECK: mov x15, x0
 ; CHECK-NEXT: bl nest_receiver
 ; CHECK: ret
 
