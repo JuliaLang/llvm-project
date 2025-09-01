@@ -616,6 +616,71 @@ bool llvm::getObjectSize(const Value *Ptr, uint64_t &Size, const DataLayout &DL,
   return true;
 }
 
+Optional<TypeSize> llvm::getBaseObjectSize(const Value *Ptr,
+                                           const DataLayout &DL,
+                                           const TargetLibraryInfo *TLI,
+                                           ObjectSizeOpts Opts) {
+  assert(Opts.EvalMode == ObjectSizeOpts::Mode::Exact &&
+         "Other modes are currently not supported");
+
+  auto Align = [&](TypeSize Size, MaybeAlign Alignment) {
+    if (Opts.RoundToAlign && Alignment && !Size.isScalable())
+      return TypeSize::getFixed(alignTo(Size.getFixedValue(), *Alignment));
+    return Size;
+  };
+
+  if (isa<UndefValue>(Ptr))
+    return TypeSize::getFixed(0);
+
+  if (isa<ConstantPointerNull>(Ptr)) {
+    if (Opts.NullIsUnknownSize || Ptr->getType()->getPointerAddressSpace())
+      return None;
+    return TypeSize::getFixed(0);
+  }
+
+  if (auto *GV = dyn_cast<GlobalVariable>(Ptr)) {
+    if (!GV->hasDefinitiveInitializer() || !GV->getValueType()->isSized())
+      return None;
+    return Align(DL.getTypeAllocSize(GV->getValueType()), GV->getAlign());
+  }
+
+  if (auto *A = dyn_cast<Argument>(Ptr)) {
+    Type *MemoryTy = A->getPointeeInMemoryValueType();
+    if (!MemoryTy || !MemoryTy->isSized())
+      return None;
+    return Align(DL.getTypeAllocSize(MemoryTy), A->getParamAlign());
+  }
+
+  if (auto *AI = dyn_cast<AllocaInst>(Ptr)) {
+    if (!AI->getAllocatedType()->isSized())
+      return None;
+    TypeSize Size = DL.getTypeAllocSize(AI->getAllocatedType());
+    if (Size.isZero())
+      return Align(Size, AI->getAlign());
+    if (AI->isArrayAllocation()) {
+      auto *C = dyn_cast<ConstantInt>(AI->getArraySize());
+      if (!C || C->getValue().getActiveBits() > 64 || Size.isScalable())
+        return None;
+      uint64_t NumElements = C->getZExtValue();
+      uint64_t ElemSize = Size.getFixedValue();
+      if (NumElements > UINT64_MAX / ElemSize)
+        return None;
+      Size = TypeSize::getFixed(ElemSize * NumElements);
+    }
+    return Align(Size, AI->getAlign());
+  }
+
+  if (auto *CB = dyn_cast<CallBase>(Ptr)) {
+    if (Optional<APInt> Size = getAllocSize(CB, TLI)) {
+      if (Size->getActiveBits() <= 64)
+        return TypeSize::getFixed(Size->getZExtValue());
+    }
+    return None;
+  }
+
+  return None;
+}
+
 Value *llvm::lowerObjectSizeCall(IntrinsicInst *ObjectSize,
                                  const DataLayout &DL,
                                  const TargetLibraryInfo *TLI,
