@@ -162,7 +162,7 @@ enter:
   %ptr = alloca i8
   store i8 42, ptr %ptr
   call void @foo(ptr %ptr)
-; CHECK: %[[D:.*]] = load i8, ptr %ptr, align 1, !invariant.group
+; CHECK: %[[D:.*]] = load i8, ptr %ptr, align 1{{$}}
   %c = load i8, ptr %ptr
 ; CHECK-NOT: load
   %d = load i8, ptr %ptr, !invariant.group !0
