@@ -2574,7 +2574,12 @@ void llvm::combineMetadata(Instruction *K, const Instruction *J,
           K->setMetadata(Kind, JMD);
         break;
       case LLVMContext::MD_invariant_group:
-        // Preserve !invariant.group in K.
+        // If K moves, only keep !invariant.group if it is present on both
+        // instructions; otherwise the invariant would be asserted on a path
+        // (J's) that never promised it. If K does not move, K stays on its
+        // original path, so its existing metadata remains valid.
+        if (DoesKMove)
+          K->setMetadata(Kind, JMD);
         break;
       case LLVMContext::MD_align:
         K->setMetadata(Kind,
@@ -2590,15 +2595,6 @@ void llvm::combineMetadata(Instruction *K, const Instruction *J,
         break;
     }
   }
-  // Set !invariant.group from J if J has it. If both instructions have it
-  // then we will just pick it from J - even when they are different.
-  // Also make sure that K is load or store - f.e. combining bitcast with load
-  // could produce bitcast with invariant.group metadata, which is invalid.
-  // FIXME: we should try to preserve both invariant.group md if they are
-  // different, but right now instruction can only have one invariant.group.
-  if (auto *JMD = J->getMetadata(LLVMContext::MD_invariant_group))
-    if (isa<LoadInst>(K) || isa<StoreInst>(K))
-      K->setMetadata(LLVMContext::MD_invariant_group, JMD);
 }
 
 void llvm::combineMetadataForCSE(Instruction *K, const Instruction *J,
