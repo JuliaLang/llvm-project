@@ -2057,8 +2057,8 @@ void AArch64FrameLowering::emitPrologue(MachineFunction &MF,
           : 0;
 
   if (windowsRequiresStackProbe(MF, NumBytes + RealignmentPadding)) {
-    // Find an available register to spill the value of X15 to, if X15 is being
-    // used already for nest.
+    // Preserve X15 if it is live at the prologue, for example as a nest
+    // parameter or after shrink-wrapping.
     unsigned X15Scratch = AArch64::NoRegister;
     const AArch64Subtarget &STI = MF.getSubtarget<AArch64Subtarget>();
     if (llvm::any_of(MBB.liveins(),
@@ -2077,6 +2077,9 @@ void AArch64FrameLowering::emitPrologue(MachineFunction &MF,
           .addReg(AArch64::X15, RegState::Undef)
           .addReg(AArch64::X15, RegState::Implicit)
           .setMIFlag(MachineInstr::FrameSetup);
+      if (NeedsWinCFI)
+        BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
+            .setMIFlag(MachineInstr::FrameSetup);
     }
 
 
@@ -2208,6 +2211,9 @@ void AArch64FrameLowering::emitPrologue(MachineFunction &MF,
           .addReg(X15Scratch, RegState::Undef)
           .addReg(X15Scratch, RegState::Implicit)
           .setMIFlag(MachineInstr::FrameSetup);
+      if (NeedsWinCFI)
+        BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
+            .setMIFlag(MachineInstr::FrameSetup);
     }
   }
 
