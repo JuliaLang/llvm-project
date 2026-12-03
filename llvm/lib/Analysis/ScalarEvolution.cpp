@@ -223,6 +223,12 @@ static cl::opt<unsigned> RangeIterThreshold(
     cl::desc("Threshold for switching to iteratively computing SCEV ranges"),
     cl::init(32));
 
+static cl::opt<unsigned> MaxDominatingCondsToCheck(
+    "scalar-evolution-max-dominating-conds", cl::Hidden,
+    cl::desc("Maximum number of dominating conditions to use when trying to "
+             "prove a predicate"),
+    cl::init(32));
+
 static cl::opt<unsigned> MaxLoopGuardCollectionDepth(
     "scalar-evolution-max-loop-guard-collection-depth", cl::Hidden,
     cl::desc("Maximum depth for recursive loop guard collection"), cl::init(1));
@@ -8951,6 +8957,17 @@ const SCEV *ScalarEvolution::BackedgeTakenInfo::getExact(
   if (!Latch)
     return SE->getCouldNotCompute();
 
+  for (const auto &ENT : ExitNotTaken) {
+    if (Preds)
+      append_range(*Preds, ENT.Predicates);
+
+    assert((Preds || ENT.hasAlwaysTruePredicate()) &&
+           "Predicate should be always true!");
+  }
+
+  if (Exact)
+    return Exact;
+
   // All exiting blocks we have gathered dominate loop's latch, so exact trip
   // count is simply a minimum out of all these calculated exit counts.
   SmallVector<SCEVUse, 2> Ops;
@@ -8962,18 +8979,13 @@ const SCEV *ScalarEvolution::BackedgeTakenInfo::getExact(
            "latch!");
 
     Ops.push_back(BECount);
-
-    if (Preds)
-      append_range(*Preds, ENT.Predicates);
-
-    assert((Preds || ENT.hasAlwaysTruePredicate()) &&
-           "Predicate should be always true!");
   }
 
   // If an earlier exit exits on the first iteration (exit count zero), then
   // a later poison exit count should not propagate into the result. This are
   // exactly the semantics provided by umin_seq.
-  return SE->getUMinFromMismatchedTypes(Ops, /* Sequential */ true);
+  Exact = SE->getUMinFromMismatchedTypes(Ops, /* Sequential */ true);
+  return Exact;
 }
 
 const ScalarEvolution::ExitNotTakenInfo *
@@ -12035,6 +12047,7 @@ bool ScalarEvolution::isLoopBackedgeGuardedByCond(const Loop *L,
   if (isImpliedViaGuard(Latch, Pred, LHS, RHS))
     return true;
 
+  unsigned NumCondsChecked = 0;
   for (DomTreeNode *DTN = DT[Latch], *HeaderDTN = DT[L->getHeader()];
        DTN != HeaderDTN; DTN = DTN->getIDom()) {
     assert(DTN && "should reach the loop header before reaching the root!");
@@ -12058,6 +12071,8 @@ bool ScalarEvolution::isLoopBackedgeGuardedByCond(const Loop *L,
     // loop body that dominate the latch.  The dominator tree better agree
     // with us on this:
     assert(DT.dominates(BasicBlockEdge(PBB, BB), Latch) && "should be!");
+    if (++NumCondsChecked > MaxDominatingCondsToCheck)
+      break;
     if (isImpliedCond(Pred, LHS, RHS, ContBr->getCondition(),
                       BB != ContBr->getSuccessor(0)))
       return true;
@@ -12130,12 +12145,16 @@ bool ScalarEvolution::isBasicBlockEntryGuardedByCond(const BasicBlock *BB,
     PredBB = ContainingLoop->getLoopPredecessor();
   else
     PredBB = BB->getSinglePredecessor();
+  unsigned NumCondsChecked = 0;
   for (std::pair<const BasicBlock *, const BasicBlock *> Pair(PredBB, BB);
        Pair.first; Pair = getPredecessorWithUniqueSuccessorForBB(Pair.first)) {
     const CondBrInst *BlockEntryPredicate =
         dyn_cast<CondBrInst>(Pair.first->getTerminator());
     if (!BlockEntryPredicate)
       continue;
+
+    if (++NumCondsChecked > MaxDominatingCondsToCheck)
+      break;
 
     if (ProveViaCond(BlockEntryPredicate->getCondition(),
                      BlockEntryPredicate->getSuccessor(0) != Pair.second))
