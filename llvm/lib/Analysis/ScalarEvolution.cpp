@@ -223,6 +223,13 @@ static cl::opt<unsigned> RangeIterThreshold(
     cl::desc("Threshold for switching to iteratively computing SCEV ranges"),
     cl::init(32));
 
+static cl::opt<unsigned> MaxDominatingCondsToCheck(
+    "scalar-evolution-max-dominating-conds", cl::Hidden,
+    cl::desc("Maximum number of dominating conditions to use when trying to "
+             "prove a predicate, including in the queries made while proving "
+             "it"),
+    cl::init(1024));
+
 static cl::opt<unsigned> MaxLoopGuardCollectionDepth(
     "scalar-evolution-max-loop-guard-collection-depth", cl::Hidden,
     cl::desc("Maximum depth for recursive loop guard collection"), cl::init(1));
@@ -12009,6 +12016,9 @@ bool ScalarEvolution::isLoopBackedgeGuardedByCond(const Loop *L,
     return false;
 
   SaveAndRestore ClearOnExit(WalkingBEDominatingConds, true);
+  if (!WalkingDominatingConds)
+    NumDomCondsChecked = 0;
+  SaveAndRestore RestoreWalking(WalkingDominatingConds, true);
 
   // See if we can exploit a trip count to prove the predicate.
   const auto &BETakenInfo = getBackedgeTakenInfo(L);
@@ -12064,6 +12074,9 @@ bool ScalarEvolution::isLoopBackedgeGuardedByCond(const Loop *L,
     // loop body that dominate the latch.  The dominator tree better agree
     // with us on this:
     assert(DT.dominates(BasicBlockEdge(PBB, BB), Latch) && "should be!");
+    if (NumDomCondsChecked >= MaxDominatingCondsToCheck)
+      continue;
+    ++NumDomCondsChecked;
     if (isImpliedCond(Pred, LHS, RHS, ContBr->getCondition(),
                       BB != ContBr->getSuccessor(0)))
       return true;
@@ -12111,6 +12124,9 @@ bool ScalarEvolution::isBasicBlockEntryGuardedByCond(const BasicBlock *BB,
     if (SplitAndProve(ProofFn))
       return true;
   }
+  if (!WalkingDominatingConds)
+    NumDomCondsChecked = 0;
+  SaveAndRestore RestoreWalking(WalkingDominatingConds, true);
 
   // Try to prove (Pred, LHS, RHS) using isImpliedCond.
   auto ProveViaCond = [&](const Value *Condition, bool Inverse) {
@@ -12142,6 +12158,10 @@ bool ScalarEvolution::isBasicBlockEntryGuardedByCond(const BasicBlock *BB,
         dyn_cast<CondBrInst>(Pair.first->getTerminator());
     if (!BlockEntryPredicate)
       continue;
+
+    if (NumDomCondsChecked >= MaxDominatingCondsToCheck)
+      break;
+    ++NumDomCondsChecked;
 
     if (ProveViaCond(BlockEntryPredicate->getCondition(),
                      BlockEntryPredicate->getSuccessor(0) != Pair.second))
@@ -14217,6 +14237,7 @@ ScalarEvolution::~ScalarEvolution() {
   assert(PendingLoopPredicates.empty() && "isImpliedCond garbage");
   assert(PendingMerges.empty() && "isImpliedViaMerge garbage");
   assert(!WalkingBEDominatingConds && "isLoopBackedgeGuardedByCond garbage!");
+  assert(!WalkingDominatingConds && "WalkingDominatingConds garbage!");
   assert(!ProvingSplitPredicate && "ProvingSplitPredicate garbage!");
 }
 
