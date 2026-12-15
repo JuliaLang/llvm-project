@@ -13353,7 +13353,7 @@ bool SLPVectorizerPass::runImpl(Function &F, ScalarEvolution *SE_,
                                 LoopInfo *LI_, DominatorTree *DT_,
                                 AssumptionCache *AC_, DemandedBits *DB_,
                                 OptimizationRemarkEmitter *ORE_) {
-  if (!RunSLPVectorization)
+  if (!RunSLPVectorization || F.hasMetadata("llvm.slp.disable"))
     return false;
   SE = SE_;
   TTI = TTI_;

@@ -7705,6 +7705,24 @@ it will contain a list of ids, including the ids of the callsites in the
 full inline sequence, in order from the leaf-most call's id to the outermost
 inlined call.
 
+'``llvm.slp.disable``' Metadata
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The ``llvm.slp.disable`` metadata may be attached to a function definition. It
+indicates that the SLP vectorizer should not vectorize the code of that
+function. The metadata node has no operands:
+
+.. code-block:: llvm
+
+    define void @f(ptr %p) !llvm.slp.disable !0 {
+      ...
+    }
+
+    !0 = !{}
+
+The metadata only applies to the function it is attached to. Code inlined from
+that function into a function without the metadata may be vectorized.
+
 Module Flags Metadata
 =====================
 
