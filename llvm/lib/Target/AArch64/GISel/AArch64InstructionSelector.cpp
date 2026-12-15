@@ -20,6 +20,7 @@
 #include "AArch64TargetMachine.h"
 #include "MCTargetDesc/AArch64AddressingModes.h"
 #include "MCTargetDesc/AArch64MCTargetDesc.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/CodeGen/GlobalISel/GenericMachineInstrs.h"
 #include "llvm/CodeGen/GlobalISel/InstructionSelector.h"
@@ -2379,6 +2380,8 @@ bool AArch64InstructionSelector::select(MachineInstr &I) {
   }
 
   MIB.setInstrAndDebugLoc(I);
+  auto ClearDebugLoc =
+      make_scope_exit([this]() { MIB.setDebugLoc(DebugLoc()); });
 
   unsigned Opcode = I.getOpcode();
   // G_PHI requires same handling as PHI
