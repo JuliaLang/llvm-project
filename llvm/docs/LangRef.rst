@@ -7375,6 +7375,24 @@ Example:
 Clang emits ``kcfi_type`` metadata nodes for address-taken functions with
 ``-fsanitize=kcfi``.
 
+'``llvm.slp.disable``' Metadata
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The ``llvm.slp.disable`` metadata may be attached to a function definition. It
+indicates that the SLP vectorizer should not vectorize the code of that
+function. The metadata node has no operands:
+
+.. code-block:: llvm
+
+    define void @f(ptr %p) !llvm.slp.disable !0 {
+      ...
+    }
+
+    !0 = !{}
+
+The metadata only applies to the function it is attached to. Code inlined from
+that function into a function without the metadata may be vectorized.
+
 Module Flags Metadata
 =====================
 
