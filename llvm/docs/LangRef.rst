@@ -7207,6 +7207,24 @@ Example:
     }
     !0 = !{i32 846595819, ptr @__llvm_rtti_proxy}
 
+'``llvm.slp.disable``' Metadata
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The ``llvm.slp.disable`` metadata may be attached to a function definition. It
+indicates that the SLP vectorizer should not vectorize the code of that
+function. The metadata node has no operands:
+
+.. code-block:: llvm
+
+    define void @f(ptr %p) !llvm.slp.disable !0 {
+      ...
+    }
+
+    !0 = !{}
+
+The metadata only applies to the function it is attached to. Code inlined from
+that function into a function without the metadata may be vectorized.
+
 Module Flags Metadata
 =====================
 
