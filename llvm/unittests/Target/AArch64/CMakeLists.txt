@@ -18,6 +18,7 @@ set(LLVM_LINK_COMPONENTS
   )
 
 add_llvm_target_unittest(AArch64Tests
+  AArch64InstructionSelectorTest.cpp
   InstSizes.cpp
   DecomposeStackOffsetTest.cpp
   MatrixRegisterAliasing.cpp
