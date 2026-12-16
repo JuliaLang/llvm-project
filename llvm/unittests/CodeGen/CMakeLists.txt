@@ -40,6 +40,7 @@ add_llvm_unittest(CodeGenTests
   PassManagerTest.cpp
   ScalableVectorMVTsTest.cpp
   SchedBoundary.cpp
+  ScheduleDAGTest.cpp
   SelectionDAGAddressAnalysisTest.cpp
   SelectionDAGPatternMatchTest.cpp
   TypeTraitsTest.cpp
