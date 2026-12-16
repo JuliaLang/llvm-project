@@ -16,6 +16,7 @@
 #define LLVM_CODEGEN_SCHEDULEDAG_H
 
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/PointerIntPair.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/iterator.h"
@@ -294,6 +295,9 @@ class TargetRegisterInfo;
     bool isHeightCurrent  : 1;         ///< True if Height is current.
     unsigned Depth = 0;                ///< Node depth.
     unsigned Height = 0;               ///< Node height.
+
+    /// The sunits Preds has an edge from, or empty while Preds is short.
+    DenseSet<const SUnit *> PredSUs;
 
   public:
     unsigned TopReadyCycle = 0; ///< Cycle relative to start when node is ready.
