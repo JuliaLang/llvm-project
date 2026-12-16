@@ -209,12 +209,13 @@ static bool isShortenableAtTheBeginning(Instruction *I) {
 static uint64_t getPointerSize(const Value *V, const DataLayout &DL,
                                const TargetLibraryInfo &TLI,
                                const Function *F) {
-  uint64_t Size;
   ObjectSizeOpts Opts;
   Opts.NullIsUnknownSize = NullPointerIsDefined(F);
 
-  if (getObjectSize(V, Size, DL, &TLI, Opts))
-    return Size;
+  if (Optional<TypeSize> Size = getBaseObjectSize(V, DL, &TLI, Opts)) {
+    if (!Size->isScalable())
+      return Size->getFixedValue();
+  }
   return MemoryLocation::UnknownSize;
 }
 
