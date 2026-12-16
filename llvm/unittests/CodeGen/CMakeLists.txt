@@ -45,6 +45,7 @@ add_llvm_unittest(CodeGenTests
   RematerializerTest.cpp
   ScalableVectorMVTsTest.cpp
   SchedBoundary.cpp
+  ScheduleDAGTest.cpp
   SelectionDAGAddressAnalysisTest.cpp
   SelectionDAGNodeConstructionTest.cpp
   SelectionDAGPatternMatchTest.cpp
