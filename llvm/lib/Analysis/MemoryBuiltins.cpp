@@ -589,24 +589,12 @@ bool llvm::getObjectSize(const Value *Ptr, uint64_t &Size, const DataLayout &DL,
 std::optional<TypeSize> llvm::getBaseObjectSize(const Value *Ptr,
                                                 const DataLayout &DL,
                                                 const TargetLibraryInfo *TLI,
-                                                ObjectSizeOpts Opts) {
-  assert(Opts.EvalMode == ObjectSizeOpts::Mode::ExactSizeFromOffset &&
-         "Other modes are currently not supported");
-
+                                                bool RoundToAlign) {
   auto Align = [&](TypeSize Size, MaybeAlign Alignment) {
-    if (Opts.RoundToAlign && Alignment && !Size.isScalable())
+    if (RoundToAlign && Alignment && !Size.isScalable())
       return TypeSize::getFixed(alignTo(Size.getFixedValue(), *Alignment));
     return Size;
   };
-
-  if (isa<UndefValue>(Ptr))
-    return TypeSize::getFixed(0);
-
-  if (isa<ConstantPointerNull>(Ptr)) {
-    if (Opts.NullIsUnknownSize || Ptr->getType()->getPointerAddressSpace())
-      return std::nullopt;
-    return TypeSize::getFixed(0);
-  }
 
   if (auto *GV = dyn_cast<GlobalVariable>(Ptr)) {
     if (!GV->hasDefinitiveInitializer() || !GV->getValueType()->isSized())
