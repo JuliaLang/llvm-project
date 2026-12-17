@@ -1169,14 +1169,10 @@ static bool getConstraintFromMemoryAccess(GetElementPtrInst &GEP,
   if (Index->getType()->getScalarSizeInBits() != BitWidth)
     return false;
 
-  ObjectSizeOpts Opts;
-  // Workaround for gep inbounds, ptr null, idx.
-  Opts.NullIsUnknownSize = true;
-  // Be conservative since we are not clear on whether an out of bounds access
-  // to the padding is UB or not.
-  Opts.RoundToAlign = true;
+  // Set RoundToAlign=true to be conservative, since we are not clear on
+  // whether an out of bounds access to the padding is UB or not.
   std::optional<TypeSize> Size =
-      getBaseObjectSize(Offset.BasePtr, DL, &TLI, Opts);
+      getBaseObjectSize(Offset.BasePtr, DL, &TLI, /*RoundToAlign=*/true);
   if (!Size || Size->isScalable())
     return false;
 
