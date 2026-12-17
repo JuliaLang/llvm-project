@@ -177,13 +177,6 @@ static uint64_t getMinimalExtentFrom(const Value &V,
   return DerefBytes;
 }
 
-/// Returns true if we can prove that the object specified by V has size Size.
-static bool isObjectSize(const Value *V, uint64_t Size, const DataLayout &DL,
-                         const TargetLibraryInfo &TLI) {
-  uint64_t ObjectSize = getObjectSize(V, DL, TLI);
-  return ObjectSize != MemoryLocation::UnknownSize && ObjectSize == Size;
-}
-
 //===----------------------------------------------------------------------===//
 // CaptureInfo implementations
 //===----------------------------------------------------------------------===//
@@ -1723,10 +1716,10 @@ AliasResult BasicAAResult::aliasCheckRecursive(
 
   // If both pointers are pointing into the same object and one of them
   // accesses the entire object, then the accesses must overlap in some way.
-  if (O1 == O2) {
-    if (V1Size.isPrecise() && V2Size.isPrecise() &&
-        (isObjectSize(O1, V1Size.getValue(), DL, TLI) ||
-         isObjectSize(O2, V2Size.getValue(), DL, TLI)))
+  if (O1 == O2 && V1Size.isPrecise() && V2Size.isPrecise()) {
+    uint64_t ObjectSize = ::getObjectSize(O1, DL, TLI);
+    if (ObjectSize != MemoryLocation::UnknownSize &&
+        (ObjectSize == V1Size.getValue() || ObjectSize == V2Size.getValue()))
       return AliasResult::PartialAlias;
   }
 
