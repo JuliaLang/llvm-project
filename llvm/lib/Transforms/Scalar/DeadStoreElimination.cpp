@@ -951,6 +951,9 @@ struct KillingLocInfo {
   mutable bool ObjSizeComputed = false;
   mutable std::optional<TypeSize> ObjSize;
 
+  // Cache for the base pointer and constant offset of the location.
+  mutable std::optional<std::pair<const Value *, int64_t>> BaseAndOffset;
+
   KillingLocInfo(const Instruction *I, const MemoryLocation &Loc,
                  const Value *UndObj)
       : I(I), Loc(Loc), UndObj(UndObj) {}
@@ -965,6 +968,18 @@ struct KillingLocInfo {
       ObjSize = ::getBaseObjectSize(UndObj, DL, &TLI);
     }
     return ObjSize;
+  }
+
+  /// Returns the location's pointer decomposed into a base pointer and a
+  /// constant offset.
+  const std::pair<const Value *, int64_t> &
+  getBaseAndOffset(const DataLayout &DL) const {
+    if (!BaseAndOffset) {
+      int64_t Offset = 0;
+      const Value *Base = GetPointerBaseWithConstantOffset(Loc.Ptr, Offset, DL);
+      BaseAndOffset.emplace(Base, Offset);
+    }
+    return *BaseAndOffset;
   }
 };
 
@@ -1279,7 +1294,6 @@ OverwriteResult DSEState::isOverwrite(const KillingLocInfo &KillingInfo,
   LocationSize KillingLocSize =
       strengthenLocationSize(KillingInfo.I, KillingInfo.Loc.Size);
   const Value *DeadPtr = DeadLoc.Ptr->stripPointerCasts();
-  const Value *KillingPtr = KillingInfo.Loc.Ptr->stripPointerCasts();
   const Value *DeadUndObj = getUnderlyingObject(DeadPtr);
 
   // Check whether the killing store overwrites the whole object, in which
@@ -1358,11 +1372,10 @@ OverwriteResult DSEState::isOverwrite(const KillingLocInfo &KillingInfo,
   // decompose the pointer into a "base + constant_offset" form.  If the base
   // pointers are equal, then we can reason about the two stores.
   DeadOff = 0;
-  KillingOff = 0;
   const Value *DeadBasePtr =
       GetPointerBaseWithConstantOffset(DeadPtr, DeadOff, DL);
-  const Value *KillingBasePtr =
-      GetPointerBaseWithConstantOffset(KillingPtr, KillingOff, DL);
+  const Value *KillingBasePtr;
+  std::tie(KillingBasePtr, KillingOff) = KillingInfo.getBaseAndOffset(DL);
 
   // If the base pointers still differ, we have two completely different
   // stores.
