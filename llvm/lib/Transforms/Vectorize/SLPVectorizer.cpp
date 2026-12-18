@@ -3057,6 +3057,10 @@ private:
     /// True if this instruction is scheduled (or considered as scheduled in the
     /// dry-run).
     bool IsScheduled = false;
+
+    /// True if the instruction may write to memory. Set for the instructions
+    /// in the list of memory accessing instructions.
+    bool MayWriteToMemory = false;
   };
 
 #ifndef NDEBUG
@@ -10661,6 +10665,7 @@ void BoUpSLP::BlockScheduling::initScheduleData(Instruction *FromI,
         FirstLoadStoreInRegion = SD;
       }
       CurrentLoadStore = SD;
+      SD->MayWriteToMemory = I->mayWriteToMemory();
     }
 
     if (match(I, m_Intrinsic<Intrinsic::stacksave>()) ||
@@ -10814,7 +10819,7 @@ void BoUpSLP::BlockScheduling::calculateDependencies(ScheduleData *SD,
         //    It's important for the loop break condition (see below) to
         //    check this limit even between two read-only instructions.
         if (DistToSrc >= MaxMemDepDistance ||
-            ((SrcMayWrite || DepDest->Inst->mayWriteToMemory()) &&
+            ((SrcMayWrite || DepDest->MayWriteToMemory) &&
              (numAliased >= AliasedCheckLimit ||
               SLP->isAliased(SrcLoc, SrcInst, DepDest->Inst)))) {
 
