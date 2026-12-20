@@ -819,11 +819,11 @@ void PromoteMem2Reg::ComputeLiveInBlocks(
       if (Idx < It->second.Index)
         It->second = {Idx, isa<LoadInst>(User)};
     }
-    for (const auto &[BB, Access] : DefUseFirstAccess) {
-      assert(Access.Index != std::numeric_limits<unsigned>::max() &&
+    for (const auto &Entry : DefUseFirstAccess) {
+      assert(Entry.second.Index != std::numeric_limits<unsigned>::max() &&
              "Def-use block must have an access to AI");
-      if (Access.IsLoad)
-        LiveInBlockWorklist.push_back(BB);
+      if (Entry.second.IsLoad)
+        LiveInBlockWorklist.push_back(Entry.first);
     }
   }
 
