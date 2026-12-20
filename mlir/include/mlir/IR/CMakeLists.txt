@@ -49,11 +49,13 @@ mlir_tablegen(SubElementAttrInterfaces.cpp.inc -gen-attr-interface-defs)
 mlir_tablegen(SubElementTypeInterfaces.h.inc -gen-type-interface-decls)
 mlir_tablegen(SubElementTypeInterfaces.cpp.inc -gen-type-interface-defs)
 add_public_tablegen_target(MLIRSubElementInterfacesIncGen)
+add_dependencies(mlir-generic-headers MLIRSubElementInterfacesIncGen)
 
 set(LLVM_TARGET_DEFINITIONS TensorEncoding.td)
 mlir_tablegen(TensorEncInterfaces.h.inc -gen-attr-interface-decls)
 mlir_tablegen(TensorEncInterfaces.cpp.inc -gen-attr-interface-defs)
 add_public_tablegen_target(MLIRTensorEncodingIncGen)
+add_dependencies(mlir-generic-headers MLIRTensorEncodingIncGen)
 
 add_mlir_doc(BuiltinAttributes BuiltinAttributes Dialects/ -gen-attrdef-doc)
 add_mlir_doc(BuiltinLocationAttributes BuiltinLocationAttributes Dialects/ -gen-attrdef-doc)
