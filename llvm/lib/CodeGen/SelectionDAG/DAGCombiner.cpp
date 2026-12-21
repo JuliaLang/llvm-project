@@ -164,10 +164,12 @@ namespace {
     /// them) when they are deleted from the underlying DAG. It relies on
     /// stable indices of nodes within the worklist.
     DenseMap<SDNode *, unsigned> WorklistMap;
-    /// This records all nodes attempted to add to the worklist since we
-    /// considered a new worklist entry. As we keep do not add duplicate nodes
-    /// in the worklist, this is different from the tail of the worklist.
-    SmallSetVector<SDNode *, 32> PruningList;
+    /// This records all nodes attempted to be added to the worklist since we
+    /// considered a new worklist entry. As we do not add duplicate nodes
+    /// in the worklist, this is different from the tail of the worklist. For
+    /// fast deduplication, whether a node is in this list is stored in the
+    /// node, see SDNode::isInCombinerPruningList().
+    SmallVector<SDNode *, 32> PruningList;
 
     /// Set of nodes which have been combined (at least once).
     ///
@@ -206,6 +208,7 @@ namespace {
       // Check any nodes added to the worklist to see if they are prunable.
       while (!PruningList.empty()) {
         auto *N = PruningList.pop_back_val();
+        N->setInCombinerPruningList(false);
         if (N->use_empty())
           recursivelyDeleteUnusedNodes(N);
       }
@@ -252,7 +255,10 @@ namespace {
 
     void ConsiderForPruning(SDNode *N) {
       // Mark this for potential pruning.
-      PruningList.insert(N);
+      if (N->isInCombinerPruningList())
+        return;
+      N->setInCombinerPruningList(true);
+      PruningList.push_back(N);
     }
 
     /// Add to the worklist making sure its instance is at the back (next to be
@@ -275,7 +281,10 @@ namespace {
     /// Remove all instances of N from the worklist.
     void removeFromWorklist(SDNode *N) {
       CombinedNodes.erase(N);
-      PruningList.remove(N);
+      if (N->isInCombinerPruningList()) {
+        llvm::erase_value(PruningList, N);
+        N->setInCombinerPruningList(false);
+      }
       StoreRootCountMap.erase(N);
 
       auto It = WorklistMap.find(N);
@@ -1661,6 +1670,8 @@ void DAGCombiner::Run(CombineLevel AtLevel) {
     // operands which have lost a user to the worklist.
     recursivelyDeleteUnusedNodes(N);
   }
+
+  assert(PruningList.empty() && "Nodes left marked as in the pruning list");
 
   // If the root changed (e.g. it was a dead load, update the root).
   DAG.setRoot(Dummy.getValue());
