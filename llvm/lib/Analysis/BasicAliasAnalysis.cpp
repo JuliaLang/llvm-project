@@ -1587,18 +1587,18 @@ AliasResult BasicAAResult::aliasCheck(const Value *V1, LocationSize V1Size,
     if (isEscapeSource(O2) &&
         AAQI.CI->isNotCapturedBeforeOrAt(O1, cast<Instruction>(O2)))
       return AliasResult::NoAlias;
-  }
 
-  // If the size of one access is larger than the entire object on the other
-  // side, then we know such behavior is undefined and can assume no alias.
-  bool NullIsValidLocation = NullPointerIsDefined(&F);
-  if ((isObjectSmallerThan(
-          O2, getMinimalExtentFrom(*V1, V1Size, DL, NullIsValidLocation), DL,
-          TLI)) ||
-      (isObjectSmallerThan(
-          O1, getMinimalExtentFrom(*V2, V2Size, DL, NullIsValidLocation), DL,
-          TLI)))
-    return AliasResult::NoAlias;
+    // If the size of one access is larger than the entire object on the other
+    // side, then we know such behavior is undefined and can assume no alias.
+    bool NullIsValidLocation = NullPointerIsDefined(&F);
+    if ((isObjectSmallerThan(
+            O2, getMinimalExtentFrom(*V1, V1Size, DL, NullIsValidLocation), DL,
+            TLI)) ||
+        (isObjectSmallerThan(
+            O1, getMinimalExtentFrom(*V2, V2Size, DL, NullIsValidLocation), DL,
+            TLI)))
+      return AliasResult::NoAlias;
+  }
 
   // If one the accesses may be before the accessed pointer, canonicalize this
   // by using unknown after-pointer sizes for both accesses. This is
