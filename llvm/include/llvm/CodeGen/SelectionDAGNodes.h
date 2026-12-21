@@ -615,6 +615,9 @@ private:
 
   SDNodeFlags Flags;
 
+  /// Whether this node is in the pruning list of DAGCombiner.
+  bool InCombinerPruningList = false;
+
 public:
   /// Unique and persistent id per SDNode in the DAG. Used for debug printing.
   /// We do not place that under `#if LLVM_ENABLE_ABI_BREAKING_CHECKS`
@@ -715,6 +718,12 @@ public:
 
   /// Set unique node id.
   void setNodeId(int Id) { NodeId = Id; }
+
+  /// Get whether this node is in the pruning list of DAGCombiner
+  bool isInCombinerPruningList() const { return InCombinerPruningList; }
+
+  /// Set whether this node is in the pruning list of DAGCombiner
+  void setInCombinerPruningList(bool InList) { InCombinerPruningList = InList; }
 
   /// Return the node ordering.
   unsigned getIROrder() const { return IROrder; }
