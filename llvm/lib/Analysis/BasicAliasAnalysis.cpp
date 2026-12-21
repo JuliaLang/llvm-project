@@ -1603,18 +1603,18 @@ AliasResult BasicAAResult::aliasCheck(const Value *V1, LocationSize V1Size,
     if (isEscapeSource(O2) && AAQI.CA->isNotCapturedBefore(
                                   O1, dyn_cast<Instruction>(O2), /*OrAt*/ true))
       return AliasResult::NoAlias;
-  }
 
-  // If the size of one access is larger than the entire object on the other
-  // side, then we know such behavior is undefined and can assume no alias.
-  bool NullIsValidLocation = NullPointerIsDefined(&F);
-  if ((isObjectSmallerThan(
-          O2, getMinimalExtentFrom(*V1, V1Size, DL, NullIsValidLocation), DL,
-          TLI)) ||
-      (isObjectSmallerThan(
-          O1, getMinimalExtentFrom(*V2, V2Size, DL, NullIsValidLocation), DL,
-          TLI)))
-    return AliasResult::NoAlias;
+    // If the size of one access is larger than the entire object on the other
+    // side, then we know such behavior is undefined and can assume no alias.
+    bool NullIsValidLocation = NullPointerIsDefined(&F);
+    if ((isObjectSmallerThan(
+            O2, getMinimalExtentFrom(*V1, V1Size, DL, NullIsValidLocation), DL,
+            TLI)) ||
+        (isObjectSmallerThan(
+            O1, getMinimalExtentFrom(*V2, V2Size, DL, NullIsValidLocation), DL,
+            TLI)))
+      return AliasResult::NoAlias;
+  }
 
   if (EnableSeparateStorageAnalysis) {
     for (AssumptionCache::ResultElem &Elem : AC.assumptionsFor(O1)) {
