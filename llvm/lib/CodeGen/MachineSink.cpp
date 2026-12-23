@@ -137,8 +137,9 @@ namespace {
 
     DenseSet<Register> RegsToClearKillFlags;
 
-    using AllSuccsCache =
-        DenseMap<MachineBasicBlock *, SmallVector<MachineBasicBlock *, 4>>;
+    /// Cached sorted sink-target successors per block across a sweep.
+    DenseMap<MachineBasicBlock *, SmallVector<MachineBasicBlock *, 4>>
+        CachedAllSuccessors;
 
     /// DBG_VALUE pointer and flag. The flag is true if this DBG_VALUE is
     /// post-dominated by another DBG_VALUE of the same variable location.
@@ -197,6 +198,7 @@ namespace {
 
     void releaseMemory() override {
       CEBCandidates.clear();
+      CachedAllSuccessors.clear();
     }
 
   private:
@@ -225,8 +227,7 @@ namespace {
                                    MachineBasicBlock *From,
                                    MachineBasicBlock *To,
                                    bool BreakPHIEdge);
-    bool SinkInstruction(MachineInstr &MI, bool &SawStore,
-                         AllSuccsCache &AllSuccessors);
+    bool SinkInstruction(MachineInstr &MI, bool &SawStore);
 
     /// If we sink a COPY inst, some debug users of it's destination may no
     /// longer be dominated by the COPY, and will eventually be dropped.
@@ -238,7 +239,7 @@ namespace {
                                  MachineBasicBlock *DefMBB, bool &BreakPHIEdge,
                                  bool &LocalUse) const;
     MachineBasicBlock *FindSuccToSinkTo(MachineInstr &MI, MachineBasicBlock *MBB,
-               bool &BreakPHIEdge, AllSuccsCache &AllSuccessors);
+                                        bool &BreakPHIEdge);
 
     void FindCycleSinkCandidates(MachineCycle *Cycle, MachineBasicBlock *BB,
                                  SmallVectorImpl<MachineInstr *> &Candidates);
@@ -246,8 +247,7 @@ namespace {
 
     bool isProfitableToSinkTo(Register Reg, MachineInstr &MI,
                               MachineBasicBlock *MBB,
-                              MachineBasicBlock *SuccToSinkTo,
-                              AllSuccsCache &AllSuccessors);
+                              MachineBasicBlock *SuccToSinkTo);
 
     bool PerformTrivialForwardCoalescing(MachineInstr &MI,
                                          MachineBasicBlock *MBB);
@@ -255,8 +255,7 @@ namespace {
     bool PerformSinkAndFold(MachineInstr &MI, MachineBasicBlock *MBB);
 
     SmallVector<MachineBasicBlock *, 4> &
-    GetAllSortedSuccessors(MachineInstr &MI, MachineBasicBlock *MBB,
-                           AllSuccsCache &AllSuccessors) const;
+    GetAllSortedSuccessors(MachineBasicBlock *MBB);
 
     std::vector<unsigned> &getBBRegisterPressure(const MachineBasicBlock &MBB);
 
@@ -704,6 +703,9 @@ bool MachineSinking::runOnMachineFunction(MachineFunction &MF) {
 
   LLVM_DEBUG(dbgs() << "******** Machine Sinking ********\n");
 
+  if (MF.empty())
+    return false;
+
   STI = &MF.getSubtarget();
   TII = STI->getInstrInfo();
   TRI = STI->getRegisterInfo();
@@ -720,16 +722,20 @@ bool MachineSinking::runOnMachineFunction(MachineFunction &MF) {
 
   bool EverMadeChange = false;
 
+  // Traverse reachable blocks in reverse post-order so forward sinking
+  // propagates in one sweep even when layout order differs from CFG order.
+  ReversePostOrderTraversal<MachineFunction *> RPOT(&MF);
+
   while (true) {
     bool MadeChange = false;
 
-    // Process all basic blocks.
     CEBCandidates.clear();
     ToSplit.clear();
-    for (auto &MBB: MF)
-      MadeChange |= ProcessBlock(MBB);
+    for (MachineBasicBlock *MBB : RPOT)
+      MadeChange |= ProcessBlock(*MBB);
 
     // If we have anything we marked as toSplit, split it now.
+    bool DidSplit = false;
     for (const auto &Pair : ToSplit) {
       auto NewSucc = Pair.first->SplitCriticalEdge(Pair.second, *this);
       if (NewSucc != nullptr) {
@@ -741,10 +747,17 @@ bool MachineSinking::runOnMachineFunction(MachineFunction &MF) {
           MBFI->onEdgeSplit(*Pair.first, *NewSucc, *MBPI);
 
         MadeChange = true;
+        DidSplit = true;
         ++NumSplit;
         CI->splitCriticalEdge(Pair.first, Pair.second, NewSucc);
       } else
         LLVM_DEBUG(dbgs() << " *** Not legal to break critical edge\n");
+    }
+    if (DidSplit) {
+      CachedAllSuccessors.clear();
+      HasStoreCache.clear();
+      StoreInstrCache.clear();
+      RPOT = ReversePostOrderTraversal<MachineFunction *>(&MF);
     }
     // If this iteration over the code changed anything, keep iterating.
     if (!MadeChange) break;
@@ -782,6 +795,7 @@ bool MachineSinking::runOnMachineFunction(MachineFunction &MF) {
     }
   }
 
+  CachedAllSuccessors.clear();
   HasStoreCache.clear();
   StoreInstrCache.clear();
 
@@ -803,9 +817,6 @@ bool MachineSinking::ProcessBlock(MachineBasicBlock &MBB) {
   if (!DT->isReachableFromEntry(&MBB)) return false;
 
   bool MadeChange = false;
-
-  // Cache all successors, sorted by frequency info and cycle depth.
-  AllSuccsCache AllSuccessors;
 
   // Walk the basic block bottom-up.  Remember if we saw a store.
   MachineBasicBlock::iterator I = MBB.end();
@@ -840,7 +851,7 @@ bool MachineSinking::ProcessBlock(MachineBasicBlock &MBB) {
       continue;
     }
 
-    if (SinkInstruction(MI, SawStore, AllSuccessors)) {
+    if (SinkInstruction(MI, SawStore)) {
       ++NumSunk;
       MadeChange = true;
     }
@@ -1031,7 +1042,7 @@ bool MachineSinking::registerPressureSetExceedsLimit(
     const MachineBasicBlock &MBB) {
   unsigned Weight = NRegs * TRI->getRegClassWeight(RC).RegWeight;
   const int *PS = TRI->getRegClassPressureSets(RC);
-  std::vector<unsigned> BBRegisterPressure = getBBRegisterPressure(MBB);
+  const std::vector<unsigned> &BBRegisterPressure = getBBRegisterPressure(MBB);
   for (; *PS != -1; PS++)
     if (Weight + BBRegisterPressure[*PS] >=
         TRI->getRegPressureSetLimit(*MBB.getParent(), *PS))
@@ -1042,8 +1053,7 @@ bool MachineSinking::registerPressureSetExceedsLimit(
 /// isProfitableToSinkTo - Return true if it is profitable to sink MI.
 bool MachineSinking::isProfitableToSinkTo(Register Reg, MachineInstr &MI,
                                           MachineBasicBlock *MBB,
-                                          MachineBasicBlock *SuccToSinkTo,
-                                          AllSuccsCache &AllSuccessors) {
+                                          MachineBasicBlock *SuccToSinkTo) {
   assert (SuccToSinkTo && "Invalid SinkTo Candidate BB");
 
   if (MBB == SuccToSinkTo)
@@ -1073,8 +1083,8 @@ bool MachineSinking::isProfitableToSinkTo(Register Reg, MachineInstr &MI,
   bool BreakPHIEdge = false;
   // FIXME - If finding successor is compile time expensive then cache results.
   if (MachineBasicBlock *MBB2 =
-          FindSuccToSinkTo(MI, SuccToSinkTo, BreakPHIEdge, AllSuccessors))
-    return isProfitableToSinkTo(Reg, MI, SuccToSinkTo, MBB2, AllSuccessors);
+          FindSuccToSinkTo(MI, SuccToSinkTo, BreakPHIEdge))
+    return isProfitableToSinkTo(Reg, MI, SuccToSinkTo, MBB2);
 
   MachineCycle *MCycle = CI->getCycle(MBB);
 
@@ -1139,14 +1149,13 @@ bool MachineSinking::isProfitableToSinkTo(Register Reg, MachineInstr &MI,
 /// Get the sorted sequence of successors for this MachineBasicBlock, possibly
 /// computing it if it was not already cached.
 SmallVector<MachineBasicBlock *, 4> &
-MachineSinking::GetAllSortedSuccessors(MachineInstr &MI, MachineBasicBlock *MBB,
-                                       AllSuccsCache &AllSuccessors) const {
-  // Do we have the sorted successors in cache ?
-  auto Succs = AllSuccessors.find(MBB);
-  if (Succs != AllSuccessors.end())
-    return Succs->second;
+MachineSinking::GetAllSortedSuccessors(MachineBasicBlock *MBB) {
+  auto [It, Inserted] = CachedAllSuccessors.try_emplace(MBB);
+  if (!Inserted)
+    return It->second;
 
-  SmallVector<MachineBasicBlock *, 4> AllSuccs(MBB->successors());
+  SmallVector<MachineBasicBlock *, 4> &AllSuccs = It->second;
+  llvm::append_range(AllSuccs, MBB->successors());
 
   // Handle cases where sinking can happen but where the sink point isn't a
   // successor. For example:
@@ -1156,10 +1165,10 @@ MachineSinking::GetAllSortedSuccessors(MachineInstr &MI, MachineBasicBlock *MBB,
   //   use x
   //
   for (MachineDomTreeNode *DTChild : DT->getNode(MBB)->children()) {
-    // DomTree children of MBB that have MBB as immediate dominator are added.
-    if (DTChild->getIDom()->getBlock() == MI.getParent() &&
-        // Skip MBBs already added to the AllSuccs vector above.
-        !MBB->isSuccessor(DTChild->getBlock()))
+    assert(DTChild->getIDom()->getBlock() == MBB &&
+           "DomTree child must have MBB as immediate dominator");
+    // Skip MBBs already added to the AllSuccs vector above.
+    if (!MBB->isSuccessor(DTChild->getBlock()))
       AllSuccs.push_back(DTChild->getBlock());
   }
 
@@ -1173,16 +1182,13 @@ MachineSinking::GetAllSortedSuccessors(MachineInstr &MI, MachineBasicBlock *MBB,
                             : CI->getCycleDepth(L) < CI->getCycleDepth(R);
       });
 
-  auto it = AllSuccessors.insert(std::make_pair(MBB, AllSuccs));
-
-  return it.first->second;
+  return AllSuccs;
 }
 
 /// FindSuccToSinkTo - Find a successor to sink this instruction to.
-MachineBasicBlock *
-MachineSinking::FindSuccToSinkTo(MachineInstr &MI, MachineBasicBlock *MBB,
-                                 bool &BreakPHIEdge,
-                                 AllSuccsCache &AllSuccessors) {
+MachineBasicBlock *MachineSinking::FindSuccToSinkTo(MachineInstr &MI,
+                                                    MachineBasicBlock *MBB,
+                                                    bool &BreakPHIEdge) {
   assert (MBB && "Invalid MachineBasicBlock!");
 
   // loop over all the operands of the specified instruction.  If there is
@@ -1233,8 +1239,7 @@ MachineSinking::FindSuccToSinkTo(MachineInstr &MI, MachineBasicBlock *MBB,
       // we should sink to. If we have reliable block frequency information
       // (frequency != 0) available, give successors with smaller frequencies
       // higher priority, otherwise prioritize smaller cycle depths.
-      for (MachineBasicBlock *SuccBlock :
-           GetAllSortedSuccessors(MI, MBB, AllSuccessors)) {
+      for (MachineBasicBlock *SuccBlock : GetAllSortedSuccessors(MBB)) {
         bool LocalUse = false;
         if (AllUsesDominatedByBlock(Reg, SuccBlock, MBB,
                                     BreakPHIEdge, LocalUse)) {
@@ -1249,7 +1254,7 @@ MachineSinking::FindSuccToSinkTo(MachineInstr &MI, MachineBasicBlock *MBB,
       // If we couldn't find a block to sink to, ignore this instruction.
       if (!SuccToSinkTo)
         return nullptr;
-      if (!isProfitableToSinkTo(Reg, MI, MBB, SuccToSinkTo, AllSuccessors))
+      if (!isProfitableToSinkTo(Reg, MI, MBB, SuccToSinkTo))
         return nullptr;
     }
   }
@@ -1594,8 +1599,7 @@ bool MachineSinking::SinkIntoCycle(MachineCycle *Cycle, MachineInstr &I) {
 
 /// SinkInstruction - Determine whether it is safe to sink the specified machine
 /// instruction out of its current block into a successor.
-bool MachineSinking::SinkInstruction(MachineInstr &MI, bool &SawStore,
-                                     AllSuccsCache &AllSuccessors) {
+bool MachineSinking::SinkInstruction(MachineInstr &MI, bool &SawStore) {
   // Don't sink instructions that the target prefers not to sink.
   if (!TII->shouldSink(MI))
     return false;
@@ -1625,7 +1629,7 @@ bool MachineSinking::SinkInstruction(MachineInstr &MI, bool &SawStore,
   bool BreakPHIEdge = false;
   MachineBasicBlock *ParentBlock = MI.getParent();
   MachineBasicBlock *SuccToSinkTo =
-      FindSuccToSinkTo(MI, ParentBlock, BreakPHIEdge, AllSuccessors);
+      FindSuccToSinkTo(MI, ParentBlock, BreakPHIEdge);
 
   // If there are no outputs, it must have side-effects.
   if (!SuccToSinkTo)
