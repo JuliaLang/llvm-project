@@ -11,7 +11,9 @@
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/Object/ObjectFile.h"
 #include <cstdint>
+#include <map>
 #include <vector>
 
 namespace llvm {
@@ -23,7 +25,11 @@ class DWARFContext;
 class DWARFDebugAranges {
 public:
   LLVM_ABI void generate(DWARFContext *CTX);
-  LLVM_ABI uint64_t findAddress(uint64_t Address) const;
+  /// Returns the offset of the compile unit that covers the address, or -1ULL.
+  /// An address with a section matches ranges in that section or, if there is
+  /// none, ranges without a section. An address without a section matches
+  /// ranges in any section.
+  LLVM_ABI uint64_t findAddress(object::SectionedAddress Address) const;
 
 private:
   void clear();
@@ -32,7 +38,8 @@ private:
                function_ref<void(Error)> WarningHandler);
 
   /// Call appendRange multiple times and then call construct.
-  void appendRange(uint64_t CUOffset, uint64_t LowPC, uint64_t HighPC);
+  void appendRange(uint64_t CUOffset, uint64_t SectionIndex, uint64_t LowPC,
+                   uint64_t HighPC);
   void construct();
 
   struct Range {
@@ -77,8 +84,11 @@ private:
   using RangeColl = std::vector<Range>;
   using RangeCollIterator = RangeColl::const_iterator;
 
-  std::vector<RangeEndpoint> Endpoints;
-  RangeColl Aranges;
+  /// Both are kept for each section index. Addresses in a relocatable object
+  /// are only unique within a section. Ranges without a section, such as all
+  /// those of a linked image, are under object::SectionedAddress::UndefSection.
+  std::map<uint64_t, std::vector<RangeEndpoint>> Endpoints;
+  std::map<uint64_t, RangeColl> Aranges;
   DenseSet<uint64_t> ParsedCUOffsets;
 };
 

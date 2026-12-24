@@ -139,8 +139,8 @@ Error DWARFDebugArangeSet::extract(DWARFDataExtractor data,
   uint64_t end_offset = Offset + full_length;
   while (*offset_ptr < end_offset) {
     uint64_t EntryOffset = *offset_ptr;
-    arangeDescriptor.Address =
-        data.getRelocatedValue(HeaderData.AddrSize, offset_ptr);
+    arangeDescriptor.Address = data.getRelocatedValue(
+        HeaderData.AddrSize, offset_ptr, &arangeDescriptor.SectionIndex);
     arangeDescriptor.Length =
         data.getRelocatedValue(HeaderData.AddrSize, offset_ptr);
 

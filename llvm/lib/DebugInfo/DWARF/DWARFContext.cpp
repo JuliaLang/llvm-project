@@ -1524,13 +1524,19 @@ DWARFCompileUnit *DWARFContext::getCompileUnitForOffset(uint64_t Offset) {
   return dyn_cast_or_null<DWARFCompileUnit>(getUnitForOffset(Offset));
 }
 
-DWARFCompileUnit *DWARFContext::getCompileUnitForCodeAddress(uint64_t Address) {
+DWARFCompileUnit *
+DWARFContext::getCompileUnitForCodeAddress(object::SectionedAddress Address) {
   uint64_t CUOffset = getDebugAranges()->findAddress(Address);
   return getCompileUnitForOffset(CUOffset);
 }
 
+DWARFCompileUnit *DWARFContext::getCompileUnitForCodeAddress(uint64_t Address) {
+  return getCompileUnitForCodeAddress(object::SectionedAddress{Address});
+}
+
 DWARFCompileUnit *DWARFContext::getCompileUnitForDataAddress(uint64_t Address) {
-  uint64_t CUOffset = getDebugAranges()->findAddress(Address);
+  uint64_t CUOffset =
+      getDebugAranges()->findAddress(object::SectionedAddress{Address});
   if (DWARFCompileUnit *OffsetCU = getCompileUnitForOffset(CUOffset))
     return OffsetCU;
 
@@ -1606,11 +1612,9 @@ DWARFContext::DIEsForAddress DWARFContext::getDIEsForAddress(uint64_t Address,
   return Result;
 }
 
-/// TODO: change input parameter from "uint64_t Address"
-///       into "SectionedAddress Address"
 static bool getFunctionNameAndStartLineForAddress(
-    DWARFCompileUnit *CU, uint64_t Address, FunctionNameKind Kind,
-    DILineInfoSpecifier::FileLineInfoKind FileNameKind,
+    DWARFCompileUnit *CU, object::SectionedAddress Address,
+    FunctionNameKind Kind, DILineInfoSpecifier::FileLineInfoKind FileNameKind,
     std::string &FunctionName, std::string &StartFile, uint32_t &StartLine,
     std::optional<uint64_t> &StartAddress) {
   // The address may correspond to instruction in some inlined function,
@@ -1729,11 +1733,11 @@ void DWARFContext::addLocalsForDie(DWARFCompileUnit *CU, DWARFDie Subprogram,
 std::vector<DILocal>
 DWARFContext::getLocalsForAddress(object::SectionedAddress Address) {
   std::vector<DILocal> Result;
-  DWARFCompileUnit *CU = getCompileUnitForCodeAddress(Address.Address);
+  DWARFCompileUnit *CU = getCompileUnitForCodeAddress(Address);
   if (!CU)
     return Result;
 
-  DWARFDie Subprogram = CU->getSubroutineForAddress(Address.Address);
+  DWARFDie Subprogram = CU->getSubroutineForAddress(Address);
   if (Subprogram.isValid())
     addLocalsForDie(CU, Subprogram, Subprogram, Result);
   return Result;
@@ -1742,13 +1746,13 @@ DWARFContext::getLocalsForAddress(object::SectionedAddress Address) {
 std::optional<DILineInfo>
 DWARFContext::getLineInfoForAddress(object::SectionedAddress Address,
                                     DILineInfoSpecifier Spec) {
-  DWARFCompileUnit *CU = getCompileUnitForCodeAddress(Address.Address);
+  DWARFCompileUnit *CU = getCompileUnitForCodeAddress(Address);
   if (!CU)
     return std::nullopt;
 
   DILineInfo Result;
   getFunctionNameAndStartLineForAddress(
-      CU, Address.Address, Spec.FNKind, Spec.FLIKind, Result.FunctionName,
+      CU, Address, Spec.FNKind, Spec.FLIKind, Result.FunctionName,
       Result.StartFileName, Result.StartLine, Result.StartAddress);
   if (Spec.FLIKind != FileLineInfoKind::None) {
     if (const DWARFLineTable *LineTable = getLineTableForUnit(CU)) {
@@ -1779,7 +1783,7 @@ DWARFContext::getLineInfoForDataAddress(object::SectionedAddress Address) {
 DILineInfoTable DWARFContext::getLineInfoForAddressRange(
     object::SectionedAddress Address, uint64_t Size, DILineInfoSpecifier Spec) {
   DILineInfoTable Lines;
-  DWARFCompileUnit *CU = getCompileUnitForCodeAddress(Address.Address);
+  DWARFCompileUnit *CU = getCompileUnitForCodeAddress(Address);
   if (!CU)
     return Lines;
 
@@ -1787,9 +1791,9 @@ DILineInfoTable DWARFContext::getLineInfoForAddressRange(
   std::string StartFileName;
   std::string FunctionName(DILineInfo::BadString);
   std::optional<uint64_t> StartAddress;
-  getFunctionNameAndStartLineForAddress(CU, Address.Address, Spec.FNKind,
-                                        Spec.FLIKind, FunctionName,
-                                        StartFileName, StartLine, StartAddress);
+  getFunctionNameAndStartLineForAddress(CU, Address, Spec.FNKind, Spec.FLIKind,
+                                        FunctionName, StartFileName, StartLine,
+                                        StartAddress);
 
   // If the Specifier says we don't need FileLineInfo, just
   // return the top-most function at the starting address.
@@ -1835,13 +1839,13 @@ DWARFContext::getInliningInfoForAddress(object::SectionedAddress Address,
                                         DILineInfoSpecifier Spec) {
   DIInliningInfo InliningInfo;
 
-  DWARFCompileUnit *CU = getCompileUnitForCodeAddress(Address.Address);
+  DWARFCompileUnit *CU = getCompileUnitForCodeAddress(Address);
   if (!CU)
     return InliningInfo;
 
   const DWARFLineTable *LineTable = nullptr;
   SmallVector<DWARFDie, 4> InlinedChain;
-  CU->getInlinedChainForAddress(Address.Address, InlinedChain);
+  CU->getInlinedChainForAddress(Address, InlinedChain);
   if (InlinedChain.size() == 0) {
     // If there is no DIE for address (e.g. it is in unavailable .dwo file),
     // try to at least get file/line info from symbol table.

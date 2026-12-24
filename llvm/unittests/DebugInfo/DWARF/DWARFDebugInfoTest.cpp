@@ -25,6 +25,7 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/ObjectYAML/DWARFEmitter.h"
+#include "llvm/ObjectYAML/yaml2obj.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/TargetSelect.h"
@@ -2274,6 +2275,231 @@ TEST(DWARFDebugInfo, TestDWARF64UnitLength) {
                         /* isDWO= */ false, DummyUnitVector);
     ASSERT_EQ(0x1122334455667788ULL, CU.getLength());
   });
+}
+
+TEST(DWARFDebugInfo, TestFunctionForSectionedAddress) {
+  // The functions "first", "second" and "other" all start at offset 0, in the
+  // sections 1, 2 and 4. "other" is in a unit of its own, whose address range
+  // is only in .debug_aranges. Section 3 has no debug info. The address of
+  // "absolute" has no relocation, like all addresses in a linked image.
+  StringRef Yaml = R"(
+!ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_REL
+  Machine: EM_X86_64
+Sections:
+  - Name: .text.first
+    Type: SHT_PROGBITS
+    Size: 0x100
+  - Name: .text.second
+    Type: SHT_PROGBITS
+    Size: 0x100
+  - Name: .text.nodebug
+    Type: SHT_PROGBITS
+    Size: 0x100
+  - Name: .text.other
+    Type: SHT_PROGBITS
+    Size: 0x100
+  - Name: .rela.debug_addr
+    Type: SHT_RELA
+    Info: .debug_addr
+    Relocations:
+      - Offset: 0x8
+        Symbol: .text.first
+        Type:   R_X86_64_64
+      - Offset: 0x10
+        Symbol: .text.second
+        Type:   R_X86_64_64
+      - Offset: 0x20
+        Symbol: .text.other
+        Type:   R_X86_64_64
+  - Name: .rela.debug_aranges
+    Type: SHT_RELA
+    Info: .debug_aranges
+    Relocations:
+      - Offset: 0x6
+        Symbol: .debug_info
+        Type:   R_X86_64_32
+        Addend: 0x3b
+      - Offset: 0x10
+        Symbol: .text.other
+        Type:   R_X86_64_64
+Symbols:
+  - Name:    .text.first
+    Type:    STT_SECTION
+    Section: .text.first
+  - Name:    .text.second
+    Type:    STT_SECTION
+    Section: .text.second
+  - Name:    .text.other
+    Type:    STT_SECTION
+    Section: .text.other
+  - Name:    .debug_info
+    Type:    STT_SECTION
+    Section: .debug_info
+DWARF:
+  debug_abbrev:
+    - Table:
+        - Code:     1
+          Tag:      DW_TAG_compile_unit
+          Children: DW_CHILDREN_yes
+          Attributes:
+            - Attribute: DW_AT_addr_base
+              Form:      DW_FORM_sec_offset
+            - Attribute: DW_AT_ranges
+              Form:      DW_FORM_sec_offset
+        - Code:     2
+          Tag:      DW_TAG_subprogram
+          Children: DW_CHILDREN_yes
+          Attributes:
+            - Attribute: DW_AT_name
+              Form:      DW_FORM_string
+            - Attribute: DW_AT_low_pc
+              Form:      DW_FORM_addrx
+            - Attribute: DW_AT_high_pc
+              Form:      DW_FORM_data1
+        - Code:     3
+          Tag:      DW_TAG_variable
+          Children: DW_CHILDREN_no
+        - Code:     4
+          Tag:      DW_TAG_compile_unit
+          Children: DW_CHILDREN_yes
+          Attributes:
+            - Attribute: DW_AT_addr_base
+              Form:      DW_FORM_sec_offset
+  debug_aranges:
+    - Version:  2
+      CuOffset: 0
+      Descriptors:
+        - Address: 0
+          Length:  0x30
+  debug_addr:
+    - Version: 5
+      Entries:
+        - Address: 0
+        - Address: 0
+        - Address: 0x40
+        - Address: 0
+  debug_rnglists:
+    - Lists:
+        - Entries:
+            - Operator: DW_RLE_startx_length
+              Values:   [ 0, 0x10 ]
+            - Operator: DW_RLE_startx_length
+              Values:   [ 1, 0x20 ]
+            - Operator: DW_RLE_startx_length
+              Values:   [ 2, 0x10 ]
+            - Operator: DW_RLE_end_of_list
+  debug_info:
+    - Version:  5
+      UnitType: DW_UT_compile
+      Entries:
+        - AbbrCode: 1
+          Values:
+            - Value: 8
+            - Value: 0x10
+        - AbbrCode: 2
+          Values:
+            - CStr:  first
+            - Value: 0
+            - Value: 0x10
+        - AbbrCode: 3
+        - AbbrCode: 0
+        - AbbrCode: 2
+          Values:
+            - CStr:  second
+            - Value: 1
+            - Value: 0x20
+        - AbbrCode: 3
+        - AbbrCode: 0
+        - AbbrCode: 2
+          Values:
+            - CStr:  absolute
+            - Value: 2
+            - Value: 0x10
+        - AbbrCode: 3
+        - AbbrCode: 0
+        - AbbrCode: 0
+    - Version:  5
+      UnitType: DW_UT_compile
+      AbbrevTableID: 0
+      Entries:
+        - AbbrCode: 4
+          Values:
+            - Value: 8
+        - AbbrCode: 2
+          Values:
+            - CStr:  other
+            - Value: 3
+            - Value: 0x30
+        - AbbrCode: 3
+        - AbbrCode: 0
+        - AbbrCode: 0
+)";
+  SmallString<0> Storage;
+  std::unique_ptr<object::ObjectFile> Obj = yaml::yaml2ObjectFile(
+      Storage, Yaml, [](const Twine &Err) { errs() << Err; });
+  ASSERT_TRUE(Obj);
+  std::unique_ptr<DWARFContext> Ctx = DWARFContext::create(*Obj);
+
+  auto GetFunctionName = [&](object::SectionedAddress Address) {
+    DILineInfoSpecifier Spec(DILineInfoSpecifier::FileLineInfoKind::None,
+                             DILineInfoSpecifier::FunctionNameKind::ShortName);
+    std::string Name = Ctx->getLineInfoForAddress(Address, Spec)
+                           .value_or(DILineInfo())
+                           .FunctionName;
+
+    // All the other lookups have to find the same function.
+    DILineInfoTable Lines = Ctx->getLineInfoForAddressRange(Address, 1, Spec);
+    EXPECT_EQ(Lines.empty() ? DILineInfo::BadString
+                            : Lines.front().second.FunctionName,
+              Name);
+    DIInliningInfo Frames = Ctx->getInliningInfoForAddress(Address, Spec);
+    std::vector<DILocal> Locals = Ctx->getLocalsForAddress(Address);
+    EXPECT_EQ(Frames.getNumberOfFrames() ? Frames.getFrame(0).FunctionName
+                                         : DILineInfo::BadString,
+              Name);
+    EXPECT_EQ(Locals.empty() ? DILineInfo::BadString : Locals[0].FunctionName,
+              Name);
+    return Name;
+  };
+
+  EXPECT_EQ(GetFunctionName({0x0, 1}), "first");
+  EXPECT_EQ(GetFunctionName({0x0, 2}), "second");
+  EXPECT_EQ(GetFunctionName({0x0, 3}), DILineInfo::BadString);
+  EXPECT_EQ(GetFunctionName({0x18, 1}), DILineInfo::BadString);
+  EXPECT_EQ(GetFunctionName({0x18, 2}), "second");
+  EXPECT_EQ(GetFunctionName({0x0, 4}), "other");
+  EXPECT_EQ(GetFunctionName({0x28, 4}), "other");
+  EXPECT_EQ(GetFunctionName({0x28, 2}), DILineInfo::BadString);
+
+  // A function without a section is found from any section, and a function in
+  // any section is found if the section of the address is not known.
+  EXPECT_EQ(GetFunctionName({0x40, 1}), "absolute");
+  EXPECT_EQ(GetFunctionName({0x40}), "absolute");
+  EXPECT_EQ(GetFunctionName({0x18}), "second");
+  EXPECT_EQ(GetFunctionName({0x28}), "other");
+  EXPECT_EQ(GetFunctionName({0x30}), DILineInfo::BadString);
+
+  DWARFUnit *FirstUnit = Ctx->getUnitAtIndex(0);
+  DWARFUnit *OtherUnit = Ctx->getUnitAtIndex(1);
+  ASSERT_EQ(OtherUnit->getOffset(), 0x3bu);
+  using object::SectionedAddress;
+  EXPECT_EQ(Ctx->getCompileUnitForCodeAddress(SectionedAddress{0x0, 1}),
+            FirstUnit);
+  EXPECT_EQ(Ctx->getCompileUnitForCodeAddress(SectionedAddress{0x0, 2}),
+            FirstUnit);
+  EXPECT_EQ(Ctx->getCompileUnitForCodeAddress(SectionedAddress{0x0, 3}),
+            nullptr);
+  EXPECT_EQ(Ctx->getCompileUnitForCodeAddress(SectionedAddress{0x0, 4}),
+            OtherUnit);
+  EXPECT_EQ(Ctx->getCompileUnitForCodeAddress(SectionedAddress{0x40, 4}),
+            FirstUnit);
+  // Without a section, the first unit that has the address in any section wins.
+  EXPECT_EQ(Ctx->getCompileUnitForCodeAddress(0x0), FirstUnit);
+  EXPECT_EQ(Ctx->getCompileUnitForCodeAddress(0x28), OtherUnit);
 }
 
 } // end anonymous namespace
