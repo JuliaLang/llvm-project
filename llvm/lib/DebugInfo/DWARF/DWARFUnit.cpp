@@ -745,16 +745,17 @@ void DWARFUnit::updateAddressDieMap(DWARFDie Die) {
         // Ignore 0-sized ranges.
         if (R.LowPC == R.HighPC)
           continue;
-        auto B = AddrDieMap.upper_bound(R.LowPC);
-        if (B != AddrDieMap.begin() && R.LowPC < (--B)->second.first) {
+        auto &DieMap = AddrDieMap[R.SectionIndex];
+        auto B = DieMap.upper_bound(R.LowPC);
+        if (B != DieMap.begin() && R.LowPC < (--B)->second.first) {
           // The range is a sub-range of existing ranges, we need to split the
           // existing range.
           if (R.HighPC < B->second.first)
-            AddrDieMap[R.HighPC] = B->second;
+            DieMap[R.HighPC] = B->second;
           if (R.LowPC > B->first)
-            AddrDieMap[B->first].first = R.LowPC;
+            DieMap[B->first].first = R.LowPC;
         }
-        AddrDieMap[R.LowPC] = std::make_pair(R.HighPC, Die);
+        DieMap[R.LowPC] = std::make_pair(R.HighPC, Die);
       }
     } else
       llvm::consumeError(DIERangesOrError.takeError());
@@ -768,18 +769,45 @@ void DWARFUnit::updateAddressDieMap(DWARFDie Die) {
     updateAddressDieMap(Child);
 }
 
-DWARFDie DWARFUnit::getSubroutineForAddress(uint64_t Address) {
+DWARFDie DWARFUnit::getSubroutineForAddress(object::SectionedAddress Address) {
   extractDIEsIfNeeded(false);
   if (AddrDieMap.empty())
     updateAddressDieMap(getUnitDIE());
-  auto R = AddrDieMap.upper_bound(Address);
-  if (R == AddrDieMap.begin())
+
+  auto Lookup = [&](const auto &DieMap) {
+    auto R = DieMap.upper_bound(Address.Address);
+    if (R == DieMap.begin())
+      return DWARFDie();
+    // upper_bound's previous item contains Address.
+    --R;
+    if (Address.Address >= R->second.first)
+      return DWARFDie();
+    return R->second.second;
+  };
+
+  // If the section is not known, accept a match in any of them. UndefSection is
+  // the greatest index, so ranges without a section come first.
+  if (Address.SectionIndex == object::SectionedAddress::UndefSection) {
+    for (const auto &Section : llvm::reverse(AddrDieMap))
+      if (DWARFDie Die = Lookup(Section.second))
+        return Die;
     return DWARFDie();
-  // upper_bound's previous item contains Address.
-  --R;
-  if (Address >= R->second.first)
-    return DWARFDie();
-  return R->second.second;
+  }
+
+  // Like the line table lookup, search for relocatable addresses first and then
+  // for absolute addresses.
+  for (uint64_t SectionIndex :
+       {Address.SectionIndex, object::SectionedAddress::UndefSection}) {
+    auto Section = AddrDieMap.find(SectionIndex);
+    if (Section != AddrDieMap.end())
+      if (DWARFDie Die = Lookup(Section->second))
+        return Die;
+  }
+  return DWARFDie();
+}
+
+DWARFDie DWARFUnit::getSubroutineForAddress(uint64_t Address) {
+  return getSubroutineForAddress(object::SectionedAddress{Address});
 }
 
 void DWARFUnit::updateVariableDieMap(DWARFDie Die) {
@@ -876,9 +904,13 @@ DWARFDie DWARFUnit::getVariableForAddress(uint64_t Address) {
   return R->second.second;
 }
 
-void
-DWARFUnit::getInlinedChainForAddress(uint64_t Address,
-                                     SmallVectorImpl<DWARFDie> &InlinedChain) {
+void DWARFUnit::getInlinedChainForAddress(
+    uint64_t Address, SmallVectorImpl<DWARFDie> &InlinedChain) {
+  getInlinedChainForAddress(object::SectionedAddress{Address}, InlinedChain);
+}
+
+void DWARFUnit::getInlinedChainForAddress(
+    object::SectionedAddress Address, SmallVectorImpl<DWARFDie> &InlinedChain) {
   assert(InlinedChain.empty());
   // Try to look for subprogram DIEs in the DWO file.
   parseDWO();

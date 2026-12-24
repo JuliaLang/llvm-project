@@ -469,9 +469,9 @@ public:
   }
 
   /// Return the compile unit which contains instruction with provided
-  /// address.
-  /// TODO: change input parameter from "uint64_t Address"
-  ///       into "SectionedAddress Address"
+  /// address. Sections are matched like in DWARFDebugAranges::findAddress.
+  DWARFCompileUnit *
+  getCompileUnitForCodeAddress(object::SectionedAddress Address);
   DWARFCompileUnit *getCompileUnitForCodeAddress(uint64_t Address);
 
   /// Return the compile unit which contains data with the provided address.

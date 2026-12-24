@@ -45,6 +45,9 @@ public:
   struct Descriptor {
     uint64_t Address;
     uint64_t Length;
+    /// The section of the address if it has a relocation, or
+    /// object::SectionedAddress::UndefSection.
+    uint64_t SectionIndex;
 
     uint64_t getEndAddress() const { return Address + Length; }
     LLVM_ABI void dump(raw_ostream &OS, uint32_t AddressSize) const;

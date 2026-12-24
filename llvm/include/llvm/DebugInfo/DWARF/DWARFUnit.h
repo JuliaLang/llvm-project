@@ -249,10 +249,14 @@ class LLVM_ABI DWARFUnit {
   /// The compile unit debug information entry items.
   std::vector<DWARFDebugInfoEntry> DieArray;
 
-  /// Map from range's start address to end address and corresponding DIE.
+  /// Map from range's start address to end address and corresponding DIE, for
+  /// each section index. Addresses in a relocatable object are only unique
+  /// within a section. Ranges without a section, such as all those of a linked
+  /// image, are under object::SectionedAddress::UndefSection.
   /// IntervalMap does not support range removal, as a result, we use the
   /// std::map::upper_bound for address range lookup.
-  std::map<uint64_t, std::pair<uint64_t, DWARFDie>> AddrDieMap;
+  std::map<uint64_t, std::map<uint64_t, std::pair<uint64_t, DWARFDie>>>
+      AddrDieMap;
 
   /// Map from the location (interpreted DW_AT_location) of a DW_TAG_variable,
   /// to the end address and the corresponding DIE.
@@ -491,7 +495,10 @@ public:
 
   /// Returns subprogram DIE with address range encompassing the provided
   /// address. The pointer is alive as long as parsed compile unit DIEs are not
-  /// cleared.
+  /// cleared. An address with a section matches ranges in that section or, if
+  /// there is none, ranges without a section. An address without a section
+  /// matches ranges in any section.
+  DWARFDie getSubroutineForAddress(object::SectionedAddress Address);
   DWARFDie getSubroutineForAddress(uint64_t Address);
 
   /// Returns variable DIE for the address provided. The pointer is alive as
@@ -501,6 +508,9 @@ public:
   /// getInlinedChainForAddress - fetches inlined chain for a given address.
   /// Returns empty chain if there is no subprogram containing address. The
   /// chain is valid as long as parsed compile unit DIEs are not cleared.
+  /// Sections are matched like in getSubroutineForAddress.
+  void getInlinedChainForAddress(object::SectionedAddress Address,
+                                 SmallVectorImpl<DWARFDie> &InlinedChain);
   void getInlinedChainForAddress(uint64_t Address,
                                  SmallVectorImpl<DWARFDie> &InlinedChain);
 
