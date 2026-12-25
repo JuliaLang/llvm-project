@@ -1,0 +1,95 @@
+; RUN: llc -mtriple=aarch64-linux-gnu < %s | FileCheck %s --check-prefixes=CHECK-LINUX
+; RUN: llc -mtriple=aarch64-none-eabi < %s | FileCheck %s --check-prefixes=CHECK-LINUX
+; RUN: llc -mtriple=aarch64-pc-windows-msvc < %s | FileCheck %s --check-prefix=CHECK-PC
+; RUN: llc -mtriple=aarch64-pc-windows-msvc -filetype=obj %s -o %t.obj
+; RUN: llc -mtriple=aarch64-apple-darwin < %s | FileCheck %s --check-prefixes=CHECK-APPLE
+
+@trampg = internal global [36 x i8] zeroinitializer, align 8
+
+declare void @llvm.init.trampoline(ptr, ptr, ptr);
+declare ptr @llvm.adjust.trampoline(ptr);
+
+define ptr @f(ptr nest %x, i64 %y) {
+; CHECK-LINUX-LABEL: f:
+; CHECK-LINUX:       add x0, x15, x0
+; CHECK-LINUX:       ret
+;
+; CHECK-PC-LABEL: f:
+; CHECK-PC:       .seh_proc f
+; CHECK-PC:       mov x9, x15
+; CHECK-PC-NEXT:  .seh_nop
+; CHECK-PC:       bl __chkstk
+; CHECK-PC-NEXT:  .seh_nop
+; CHECK-PC:       sub sp, sp, x15, lsl #4
+; CHECK-PC-NEXT:  .seh_stackalloc 974016
+; CHECK-PC-NEXT:  mov x15, x9
+; CHECK-PC-NEXT:  .seh_nop
+; CHECK-PC-NEXT:  .seh_endprologue
+; CHECK-PC-NEXT:  add x0, x15, x0
+; CHECK-PC:       ret
+;
+; CHECK-APPLE-LABEL: f:
+; CHECK-APPLE:       add x0, x15, x0
+; CHECK-APPLE:       ret
+  %chkstack = alloca [974010 x i8]
+  %sum = getelementptr i8, ptr %x, i64 %y
+  ret ptr %sum
+}
+
+define i64 @func1() {
+; CHECK-LINUX-LABEL: func1:
+; CHECK-LINUX-DAG:   mov w{{[0-9]+}}, #544
+; CHECK-LINUX-DAG:   movk w{{[0-9]+}}, #54815, lsl #16
+; CHECK-LINUX-DAG:   mov x{{[0-9]+}}, #143
+; CHECK-LINUX-DAG:   movk x{{[0-9]+}}, #22528, lsl #16
+; CHECK-LINUX-DAG:   movk x{{[0-9]+}}, #177, lsl #32
+; CHECK-LINUX-DAG:   movk x{{[0-9]+}}, #22528, lsl #48
+; CHECK-LINUX:       bl __clear_cache
+; CHECK-LINUX:       ret
+;
+; CHECK-PC-LABEL: func1:
+; CHECK-PC-DAG:      mov w{{[0-9]+}}, #544
+; CHECK-PC-DAG:      movk w{{[0-9]+}}, #54815, lsl #16
+; CHECK-PC-DAG:      mov x{{[0-9]+}}, #143
+; CHECK-PC-DAG:      movk x{{[0-9]+}}, #22528, lsl #16
+; CHECK-PC-DAG:      movk x{{[0-9]+}}, #177, lsl #32
+; CHECK-PC-DAG:      movk x{{[0-9]+}}, #22528, lsl #48
+; CHECK-PC:          bl __clear_cache
+; CHECK-PC:          ret
+;
+; CHECK-APPLE-LABEL: func1:
+; CHECK-APPLE-DAG:   mov w{{[0-9]+}}, #544
+; CHECK-APPLE-DAG:   movk w{{[0-9]+}}, #54815, lsl #16
+; CHECK-APPLE-DAG:   mov x{{[0-9]+}}, #143
+; CHECK-APPLE-DAG:   movk x{{[0-9]+}}, #22528, lsl #16
+; CHECK-APPLE-DAG:   movk x{{[0-9]+}}, #177, lsl #32
+; CHECK-APPLE-DAG:   movk x{{[0-9]+}}, #22528, lsl #48
+; CHECK-APPLE:       bl ___clear_cache
+; CHECK-APPLE:       ret
+  %val = alloca i64
+  %tramp = alloca [36 x i8], align 8
+  call void @llvm.init.trampoline(ptr %tramp, ptr @f, ptr %val)
+  %fp = call ptr @llvm.adjust.trampoline(ptr %tramp)
+  ret i64 0
+}
+
+define i64 @func2() {
+; CHECK-LINUX-LABEL: func2:
+; CHECK-LINUX:       mov x{{[0-9]+}}, #143
+; CHECK-LINUX:       bl __clear_cache
+; CHECK-LINUX:       ret
+;
+; CHECK-PC-LABEL: func2:
+; CHECK-PC:       mov x{{[0-9]+}}, #143
+; CHECK-PC:       bl __clear_cache
+; CHECK-PC:       ret
+;
+; CHECK-APPLE-LABEL: func2:
+; CHECK-APPLE:       mov x{{[0-9]+}}, #143
+; CHECK-APPLE:       bl ___clear_cache
+; CHECK-APPLE:       ret
+  %val = alloca i64
+  call void @llvm.init.trampoline(ptr @trampg, ptr @f, ptr %val)
+  %fp = call ptr @llvm.adjust.trampoline(ptr @trampg)
+  ret i64 0
+}
