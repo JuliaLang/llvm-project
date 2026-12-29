@@ -15326,6 +15326,21 @@ void BoUpSLP::transformNodes() {
     }
     return false;
   };
+  // Collect wider vectorized loop header PHIs once to reject mixed-width
+  // gather subvectors.
+  SmallDenseMap<const Loop *, SmallVector<const TreeEntry *, 2>, 2>
+      LoopHeaderPHIs;
+  if (!LI->empty()) {
+    for (unsigned Idx : seq<unsigned>(BaseGraphSize)) {
+      const TreeEntry *TE = VectorizableTree[Idx].get();
+      if (TE->State == TreeEntry::Vectorize && TE->hasState() &&
+          TE->getOpcode() == Instruction::PHI && TE->Scalars.size() > 2) {
+        const BasicBlock *PhiBB = TE->getMainOp()->getParent();
+        if (const Loop *L = LI->getLoopFor(PhiBB); L && L->getHeader() == PhiBB)
+          LoopHeaderPHIs[L].push_back(TE);
+      }
+    }
+  }
   // The tree may grow here, so iterate over nodes, built before.
   for (unsigned Idx : seq<unsigned>(BaseGraphSize)) {
     TreeEntry &E = *VectorizableTree[Idx];
@@ -15347,6 +15362,81 @@ void BoUpSLP::transformNodes() {
       // Check if the node is a copy of other vector nodes.
       if (CheckForSameVectorNodes(E))
         continue;
+      // Reject non-PHI, non-load subvector slices that feed back from a wider
+      // loop header PHI in the same loop, which would split the recurrence
+      // across widths.
+      const Loop *GatherLoop = nullptr;
+      SmallPtrSet<const TreeEntry *, 4> CycleLoopPHIs;
+      if (!LoopHeaderPHIs.empty() && E.UserTreeIndex) {
+        SmallPtrSet<const TreeEntry *, 4> LoopAncestors;
+        for (const TreeEntry *ParentTE = E.UserTreeIndex.UserTE;
+             ParentTE && !ParentTE->isGather() && ParentTE->hasState();
+             ParentTE = ParentTE->UserTreeIndex.UserTE) {
+          const Loop *ParentLoop =
+              LI->getLoopFor(ParentTE->getMainOp()->getParent());
+          if (!ParentLoop)
+            break;
+          if (!GatherLoop)
+            GatherLoop = ParentLoop;
+          else if (ParentLoop != GatherLoop)
+            break;
+          LoopAncestors.insert(ParentTE);
+        }
+        if (auto It = GatherLoop ? LoopHeaderPHIs.find(GatherLoop)
+                                 : LoopHeaderPHIs.end();
+            It != LoopHeaderPHIs.end()) {
+          for (const TreeEntry *PhiTE : It->second) {
+            bool ClosesCycle =
+                LoopAncestors.contains(PhiTE) ||
+                any_of(seq<unsigned>(PhiTE->getNumOperands()),
+                       [&](unsigned OperandIdx) {
+                         return any_of(
+                             PhiTE->getOperand(OperandIdx), [&](Value *V) {
+                               return isa<Instruction>(V) &&
+                                      any_of(getTreeEntries(V),
+                                             [&](const TreeEntry *VTE) {
+                                               return LoopAncestors.contains(
+                                                   VTE);
+                                             });
+                             });
+                       });
+            if (ClosesCycle)
+              CycleLoopPHIs.insert(PhiTE);
+          }
+        }
+      }
+      auto ClosesMixedWidthLoopCycle = [&](ArrayRef<Value *> Slice,
+                                           const InstructionsState &S) {
+        if (CycleLoopPHIs.empty() || isa<PHINode, LoadInst>(S.getMainOp()) ||
+            LI->getLoopFor(S.getMainOp()->getParent()) != GatherLoop)
+          return false;
+        constexpr unsigned MaxVisited = 64;
+        SmallVector<const Instruction *> Worklist;
+        for (Value *V : Slice)
+          if (const auto *SliceI = dyn_cast<Instruction>(V))
+            Worklist.push_back(SliceI);
+        SmallPtrSet<const Instruction *, 16> Visited;
+        while (!Worklist.empty() && Visited.size() < MaxVisited) {
+          const Instruction *I = Worklist.pop_back_val();
+          if (!Visited.insert(I).second)
+            continue;
+          if (isa<PHINode>(I)) {
+            if (any_of(getTreeEntries(I), [&](const TreeEntry *TE) {
+                  return CycleLoopPHIs.contains(TE) &&
+                         TE->Scalars.size() > Slice.size();
+                }))
+              return true;
+          } else if (isa<LoadInst>(I) ||
+                     (isa<CallBase>(I) && I->mayReadOrWriteMemory())) {
+            continue;
+          }
+          for (const Value *Op : I->operand_values())
+            if (const auto *OpI = dyn_cast<Instruction>(Op);
+                OpI && LI->getLoopFor(OpI->getParent()) == GatherLoop)
+              Worklist.push_back(OpI);
+        }
+        return false;
+      };
       // Try to find vectorizable sequences and transform them into a series of
       // insertvector instructions.
       unsigned StartIdx = 0;
@@ -15397,7 +15487,8 @@ void BoUpSLP::transformNodes() {
             InstructionsState S = getSameOpcode(Slice, *TLI);
             if (!S || !allSameOpcode(Slice) || !allSameBlock(Slice) ||
                 (S.getOpcode() == Instruction::Load &&
-                 areKnownNonVectorizableLoads(Slice)))
+                 areKnownNonVectorizableLoads(Slice)) ||
+                ClosesMixedWidthLoopCycle(Slice, S))
               continue;
             if (VF == 2) {
               // Cache the cost check lazily - both branches below may need it.
@@ -20014,15 +20105,20 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
 
   SmallDenseMap<std::tuple<const TreeEntry *, Value *, Instruction *>, uint64_t>
       EntryToScale;
-  auto ScaleCost = [&](InstructionCost C, const TreeEntry &TE,
-                       Value *Scalar = nullptr, Instruction *U = nullptr) {
-    if (!C.isValid() || C == 0)
-      return C;
+  auto GetScale = [&](const TreeEntry &TE, Value *Scalar = nullptr,
+                      Instruction *U = nullptr) -> uint64_t {
     uint64_t &Scale =
         EntryToScale.try_emplace(std::make_tuple(&TE, Scalar, U), 0)
             .first->getSecond();
     if (!Scale)
       Scale = getScaleToLoopIterations(TE, Scalar, U);
+    return Scale;
+  };
+  auto ScaleCost = [&](InstructionCost C, const TreeEntry &TE,
+                       Value *Scalar = nullptr, Instruction *U = nullptr) {
+    if (!C.isValid() || C == 0)
+      return C;
+    uint64_t Scale = GetScale(TE, Scalar, U);
     LLVM_DEBUG(dbgs() << "Scale " << Scale << " For entry " << TE.Idx << "\n");
     return C * Scale;
   };
@@ -20112,15 +20208,32 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
   // Using the NCD of all effective sites rather than the first-encountered
   // user's block makes the extract-cost scale order-independent and correct
   // even when users live in different loop nests.
-  SmallDenseMap<Value *, BasicBlock *> ScalarToExtractBlock;
-  for (const ExternalUser &EU : ExternalUses) {
-    if (!EU.User || isa<InsertElementInst>(EU.User))
-      continue;
+  auto IsIgnoredExternalUser = [&](const ExternalUser &EU) {
     if (EphValues.count(EU.User))
-      continue;
-    BasicBlock *UserParent = cast<Instruction>(EU.User)->getParent();
-    if (!DT->isReachableFromEntry(UserParent) || UserParent->isEHPad() ||
-        isa_and_present<UnreachableInst>(UserParent->getTerminator()))
+      return true;
+    if (auto *UserI = cast_if_present<Instruction>(EU.User)) {
+      BasicBlock *UserParent = UserI->getParent();
+      if (!DT->isReachableFromEntry(UserParent) || UserParent->isEHPad() ||
+          isa_and_present<UnreachableInst>(UserParent->getTerminator()))
+        return true;
+    }
+    return false;
+  };
+  auto GetFoldedInsertIdx =
+      [](const ExternalUser &EU) -> std::optional<unsigned> {
+    if (auto *VU = dyn_cast_if_present<InsertElementInst>(EU.User);
+        VU && VU->getOperand(1) == EU.Scalar &&
+        isa<FixedVectorType>(VU->getType()))
+      return getElementIndex(VU);
+    return std::nullopt;
+  };
+  TTI::TargetCostKind CostKind = TTI::TCK_RecipThroughput;
+  SmallDenseMap<Value *, BasicBlock *> ScalarToExtractBlock;
+  for (const ExternalUser &EU :
+       make_filter_range(ExternalUses, [&](const ExternalUser &EU) {
+         return EU.User && !GetFoldedInsertIdx(EU);
+       })) {
+    if (IsIgnoredExternalUser(EU))
       continue;
     BasicBlock *UseBlock = nullptr;
     if (auto *PHI = dyn_cast<PHINode>(EU.User)) {
@@ -20150,34 +20263,62 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
     if (!Inserted && It->second && UseBlock)
       It->second = DT->findNearestCommonDominator(It->second, UseBlock);
   }
+  auto GetBlockScale = [&](Value *Scalar, BasicBlock *BB) -> uint64_t {
+    if (const Loop *L = BB ? LI->getLoopFor(BB) : nullptr)
+      return getLoopNestScale(
+          findInnermostNonInvariantLoop(L, ArrayRef<Value *>(Scalar)));
+    return 1;
+  };
+  auto GetExtractBlockScale = [&](Value *Scalar) -> uint64_t {
+    BasicBlock *ExtractBB = ScalarToExtractBlock.lookup(Scalar);
+    if (ExtractBB)
+      if (auto *ScalarI = dyn_cast<Instruction>(Scalar);
+          ScalarI && !DT->dominates(ScalarI->getParent(), ExtractBB))
+        ExtractBB = ScalarI->getParent();
+    return GetBlockScale(Scalar, ExtractBB);
+  };
+  auto FindLiveTreeEntry = [&](Value *V) -> const TreeEntry * {
+    ArrayRef<TreeEntry *> TEs = getTreeEntries(V);
+    const auto *It = find_if_not(TEs, [&](const TreeEntry *TE) {
+      return TransformedToGatherNodes.contains(TE) || DeletedNodes.contains(TE);
+    });
+    return It != TEs.end() ? *It : nullptr;
+  };
+  const bool HasLoopScaling = !LI->empty() && LoopAwareTripCount != 0;
+  SmallDenseMap<Value *, std::pair<InstructionCost, uint64_t>, 8>
+      ScalarToChargedExtract;
 
+  struct PendingExtract {
+    size_t ExtIdx;
+    InstructionCost UnscaledExtraCost;
+    bool IsNonStruct;
+  };
+  struct FoldableInsert {
+    size_t ExtIdx;
+    unsigned InsertIdx;
+    InstructionCost UnscaledExtraCost;
+  };
+  SmallVector<PendingExtract> PendingExtracts;
+  SmallDenseMap<Value *, unsigned, 8> ScalarToPendingIdx;
+  SmallVector<FoldableInsert> FoldableInserts;
+  SmallDenseMap<Value *, unsigned, 8> ScalarToFoldableIdx;
+  SmallPtrSet<Value *, 8> NullptrUserScalars;
   SmallDenseSet<std::pair<Value *, Value *>, 8> CheckedScalarUser;
-  for (ExternalUser &EU : ExternalUses) {
+  for (auto [ExtIdx, EU] : enumerate(ExternalUses)) {
     LLVM_DEBUG(dbgs() << "SLP: Computing cost for external use of TreeEntry "
                       << EU.E.Idx << " in lane " << EU.Lane << "\n");
     LLVM_DEBUG(if (EU.User) dbgs() << "  User:" << *EU.User << "\n";
                else dbgs() << "  User: nullptr\n");
     LLVM_DEBUG(dbgs() << "  Use: " << EU.Scalar->getNameOrAsOperand() << "\n");
 
-    // Uses by ephemeral values are free (because the ephemeral value will be
-    // removed prior to code generation, and so the extraction will be
-    // removed as well).
-    if (EphValues.count(EU.User))
+    // Ignore uses by ephemeral values or in unreachable/EH blocks.
+    if (IsIgnoredExternalUser(EU))
       continue;
 
     // Check if the scalar for the given user or all users is accounted already.
     if (!CheckedScalarUser.insert(std::make_pair(EU.Scalar, EU.User)).second ||
         (EU.User &&
          CheckedScalarUser.contains(std::make_pair(EU.Scalar, nullptr))))
-      continue;
-
-    // Used in unreachable blocks or in EH pads (rarely executed) or is
-    // terminated with unreachable instruction.
-    if (BasicBlock *UserParent =
-            EU.User ? cast<Instruction>(EU.User)->getParent() : nullptr;
-        UserParent &&
-        (!DT->isReachableFromEntry(UserParent) || UserParent->isEHPad() ||
-         isa_and_present<UnreachableInst>(UserParent->getTerminator())))
       continue;
 
     // No extract cost for vector "scalar" if REVEC is disabled.
@@ -20189,78 +20330,15 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
     if (isa<InsertValueInst>(EU.Scalar))
       continue;
 
-    // If found user is an insertelement, do not calculate extract cost but try
-    // to detect it as a final shuffled/identity match.
-    // TODO: what if a user is insertvalue when REVEC is enabled?
-    if (auto *VU = dyn_cast_or_null<InsertElementInst>(EU.User);
-        VU && VU->getOperand(1) == EU.Scalar) {
-      if (auto *FTy = dyn_cast<FixedVectorType>(VU->getType())) {
-        if (!UsedInserts.insert(VU).second)
-          continue;
-        std::optional<unsigned> InsertIdx = getElementIndex(VU);
-        if (InsertIdx) {
-          const TreeEntry *ScalarTE = &EU.E;
-          auto *It = find_if(
-              ShuffledInserts,
-              [this, VU](const ShuffledInsertData<const TreeEntry *> &Data) {
-                // Checks if 2 insertelements are from the same buildvector.
-                InsertElementInst *VecInsert = Data.InsertElements.front();
-                return areTwoInsertFromSameBuildVector(
-                    VU, VecInsert, [this](InsertElementInst *II) -> Value * {
-                      Value *Op0 = II->getOperand(0);
-                      if (isVectorized(II) && !isVectorized(Op0))
-                        return nullptr;
-                      return Op0;
-                    });
-              });
-          int VecId = -1;
-          if (It == ShuffledInserts.end()) {
-            auto &Data = ShuffledInserts.emplace_back();
-            Data.InsertElements.emplace_back(VU);
-            DemandedElts.push_back(APInt::getZero(FTy->getNumElements()));
-            VecId = ShuffledInserts.size() - 1;
-            auto It = MinBWs.find(ScalarTE);
-            if (It != MinBWs.end() &&
-                VectorCasts
-                    .insert(std::make_pair(ScalarTE, FTy->getElementType()))
-                    .second) {
-              unsigned BWSz = It->second.first;
-              unsigned DstBWSz = DL->getTypeSizeInBits(FTy->getElementType());
-              unsigned VecOpcode;
-              if (DstBWSz < BWSz)
-                VecOpcode = Instruction::Trunc;
-              else
-                VecOpcode =
-                    It->second.second ? Instruction::SExt : Instruction::ZExt;
-              TTI::TargetCostKind CostKind = TTI::TCK_RecipThroughput;
-              InstructionCost C = TTI->getCastInstrCost(
-                  VecOpcode, FTy,
-                  getWidenedType(IntegerType::get(FTy->getContext(), BWSz),
-                                 FTy->getNumElements()),
-                  TTI::CastContextHint::None, CostKind);
-              LLVM_DEBUG(dbgs() << "SLP: Adding cost " << C
-                                << " for extending externally used vector with "
-                                   "non-equal minimum bitwidth.\n");
-              Cost += C;
-            }
-          } else {
-            if (isFirstInsertElement(VU, It->InsertElements.front()))
-              It->InsertElements.front() = VU;
-            VecId = std::distance(ShuffledInserts.begin(), It);
-          }
-          int InIdx = *InsertIdx;
-          SmallVectorImpl<int> &Mask =
-              ShuffledInserts[VecId].ValueMasks[ScalarTE];
-          if (Mask.empty())
-            Mask.assign(FTy->getNumElements(), PoisonMaskElem);
-          Mask[InIdx] = EU.Lane;
-          DemandedElts[VecId].setBit(InIdx);
-          continue;
-        }
-      }
-    }
+    if (!EU.User)
+      NullptrUserScalars.insert(EU.Scalar);
 
-    TTI::TargetCostKind CostKind = TTI::TCK_RecipThroughput;
+    // Defer folding insertelement users into ShuffledInserts until after
+    // scalar-keep decisions so any user rewritten to nullptr is costed as an
+    // extract to match codegen.
+    // TODO: what if a user is insertvalue when REVEC is enabled?
+    std::optional<unsigned> FoldedInsertIdx = GetFoldedInsertIdx(EU);
+
     // If we plan to rewrite the tree in a smaller type, we will need to sign
     // extend the extracted value back to the original type. Here, we account
     // for the extract and the added cost of the sign extend if needed.
@@ -20279,8 +20357,7 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
     }
     // We only add extract cost once for the same scalar and struct field.
     auto ExtractKey = std::make_pair(EU.Scalar, Indices);
-    if (!isa_and_nonnull<InsertElementInst>(EU.User) &&
-        !ExtractCostCalculated.insert(ExtractKey).second)
+    if (!FoldedInsertIdx && !ExtractCostCalculated.insert(ExtractKey).second)
       continue;
     if (It != MinBWs.end()) {
       Type *MinTy = IntegerType::get(F->getContext(), It->second.first);
@@ -20305,6 +20382,75 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
       LLVM_DEBUG(dbgs() << "  ExtractElement cost for " << *ScalarTy << " from "
                         << *VecTy << ": " << ExtraCost << "\n");
     }
+    if (FoldedInsertIdx) {
+      ScalarToFoldableIdx.try_emplace(EU.Scalar, FoldableInserts.size());
+      FoldableInserts.push_back({ExtIdx, *FoldedInsertIdx, ExtraCost});
+      continue;
+    }
+    if (Indices.empty())
+      ScalarToPendingIdx.try_emplace(EU.Scalar, PendingExtracts.size());
+    PendingExtracts.push_back({ExtIdx, ExtraCost, Indices.empty()});
+  }
+
+  // Evaluate scalar-keep decisions in def-before-use order so operand
+  // decisions do not depend on ExternalUses iteration order.
+  SmallVector<unsigned> EvalOrder;
+  EvalOrder.reserve(PendingExtracts.size());
+  if (PendingExtracts.size() <= 1) {
+    if (!PendingExtracts.empty())
+      EvalOrder.push_back(0);
+  } else {
+    SmallVector<uint8_t> VisitState(PendingExtracts.size(), 0);
+    SmallVector<unsigned> Stack;
+    for (unsigned StartIdx : seq<unsigned>(PendingExtracts.size())) {
+      if (VisitState[StartIdx] != 0)
+        continue;
+      Stack.push_back(StartIdx);
+      while (!Stack.empty()) {
+        unsigned PendingIdx = Stack.back();
+        if (VisitState[PendingIdx] == 0) {
+          VisitState[PendingIdx] = 1;
+          auto PushOperandDeps = [&](const Instruction *SrcI) {
+            const Loop *PhiLoop = nullptr;
+            if (isa<PHINode>(SrcI)) {
+              const BasicBlock *BB = SrcI->getParent();
+              if (const Loop *L = LI->getLoopFor(BB); L && L->getHeader() == BB)
+                PhiLoop = L;
+            }
+            for (const Value *Op : SrcI->operand_values()) {
+              if (PhiLoop)
+                if (const auto *OpI = dyn_cast<Instruction>(Op);
+                    OpI && PhiLoop->contains(OpI->getParent()))
+                  continue;
+              if (auto It = ScalarToPendingIdx.find(Op);
+                  It != ScalarToPendingIdx.end() && VisitState[It->second] == 0)
+                Stack.push_back(It->second);
+            }
+          };
+          if (const auto *I = dyn_cast<Instruction>(
+                  ExternalUses[PendingExtracts[PendingIdx].ExtIdx].Scalar)) {
+            PushOperandDeps(I);
+            if (const auto *CI = dyn_cast<CastInst>(I))
+              if (const auto *OpI = dyn_cast<Instruction>(CI->getOperand(0));
+                  OpI && !ScalarToPendingIdx.contains(OpI))
+                PushOperandDeps(OpI);
+          }
+        } else {
+          Stack.pop_back();
+          if (VisitState[PendingIdx] == 1) {
+            VisitState[PendingIdx] = 2;
+            EvalOrder.push_back(PendingIdx);
+          }
+        }
+      }
+    }
+  }
+
+  for (unsigned PendingIdx : EvalOrder) {
+    const PendingExtract &PE = PendingExtracts[PendingIdx];
+    ExternalUser &EU = ExternalUses[PE.ExtIdx];
+    const TreeEntry *Entry = &EU.E;
+    InstructionCost ExtraCost = PE.UnscaledExtraCost;
     // Leave the scalar instructions as is if they are cheaper than extracts.
     if (Entry->Idx != 0 || Entry->getOpcode() == Instruction::GetElementPtr ||
         Entry->getOpcode() == Instruction::Load) {
@@ -20320,18 +20466,25 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
       };
       if (!ValueToExtUses) {
         ValueToExtUses.emplace();
+        // Ignore phis in loops and ignored users.
         for (const auto &P : enumerate(ExternalUses)) {
-          // Ignore phis in loops.
-          if (IsPhiInLoop(P.value()))
+          const ExternalUser &ExtU = P.value();
+          if (IsPhiInLoop(ExtU) || IsIgnoredExternalUser(ExtU))
             continue;
-
-          ValueToExtUses->try_emplace(P.value().Scalar, P.index());
+          ValueToExtUses->try_emplace(ExtU.Scalar, P.index());
         }
       }
       // Can use original instruction, if no operands vectorized or they are
       // marked as externally used already.
       auto *Inst = cast<Instruction>(EU.Scalar);
       InstructionCost ScalarCost = TTI->getInstructionCost(Inst, CostKind);
+      const uint64_t InstScale =
+          HasLoopScaling ? GetScale(*Entry, EU.Scalar) : 1;
+      const uint64_t ExtractScale = !HasLoopScaling || !EU.User
+                                        ? InstScale
+                                        : GetExtractBlockScale(EU.Scalar);
+      InstructionCost ScaledInstCost = ScalarCost * InstScale;
+      InstructionCost ScaledExtraCost = ExtraCost * ExtractScale;
       auto OperandIsScalar = [&](Value *V) {
         if (!isVectorized(V)) {
           // Some extractelements might be not vectorized, but
@@ -20346,28 +20499,117 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
         return ValueToExtUses->contains(V);
       };
       bool CanBeUsedAsScalar = all_of(Inst->operands(), OperandIsScalar);
-      bool CanBeUsedAsScalarCast = false;
+      Instruction *CastOperand = nullptr;
+      InstructionCost CastOpCost = 0;
+      uint64_t CastOpScale = 1;
       if (auto *CI = dyn_cast<CastInst>(Inst); CI && !CanBeUsedAsScalar) {
         if (auto *Op = dyn_cast<Instruction>(CI->getOperand(0));
             Op && all_of(Op->operands(), OperandIsScalar)) {
-          InstructionCost OpCost =
-              (isVectorized(Op) && !ValueToExtUses->contains(Op))
-                  ? TTI->getInstructionCost(Op, CostKind)
-                  : 0;
-          if (ScalarCost + OpCost <= ExtraCost) {
-            CanBeUsedAsScalar = CanBeUsedAsScalarCast = true;
-            ScalarCost += OpCost;
+          InstructionCost OpCost = 0;
+          uint64_t OpScale = 1;
+          if (isVectorized(Op) && !ValueToExtUses->contains(Op)) {
+            OpCost = TTI->getInstructionCost(Op, CostKind);
+            if (HasLoopScaling)
+              if (const TreeEntry *OpTE = FindLiveTreeEntry(Op))
+                OpScale = GetScale(*OpTE, Op);
+          }
+          if (ScaledInstCost + OpCost * OpScale <= ScaledExtraCost) {
+            CanBeUsedAsScalar = true;
+            CastOperand = Op;
+            CastOpCost = OpCost;
+            CastOpScale = OpScale;
           }
         }
       }
       if (CanBeUsedAsScalar) {
-        bool KeepScalar = ScalarCost <= ExtraCost;
+        // Keeping a scalar runs it in its own loop and moves its vectorized
+        // operands' extracts to their definition blocks. Price both at their
+        // execution loops.
+        InstructionCost OperandSinkingCost = 0;
+        bool HasSunkOperand = false;
+        SmallVector<std::pair<unsigned, uint64_t>> OperandsToSink;
+        SmallPtrSet<Value *, 4> SeenOperands;
+        auto CollectOperandSinking = [&](Instruction *SrcInst) {
+          for (Value *V : make_filter_range(SrcInst->operands(), [](Value *V) {
+                 return !isa<StructType>(V->getType());
+               })) {
+            if (!SeenOperands.insert(V).second)
+              continue;
+            auto It = ValueToExtUses->find(V);
+            if (It == ValueToExtUses->end())
+              continue;
+            const ExternalUser &OperandEU = ExternalUses[It->second];
+            uint64_t OperandDefScale =
+                HasLoopScaling ? GetScale(OperandEU.E, V) : 1;
+            OperandsToSink.emplace_back(It->second, OperandDefScale);
+            if (!OperandEU.User || ExternalUsesAsOriginalScalar.contains(V) ||
+                NullptrUserScalars.contains(V))
+              continue;
+            if (auto PendingIt = ScalarToPendingIdx.find(V);
+                PendingIt != ScalarToPendingIdx.end()) {
+              if (!HasLoopScaling)
+                continue;
+              uint64_t OperandExtractScale = GetExtractBlockScale(V);
+              if (OperandDefScale <= OperandExtractScale)
+                continue;
+              HasSunkOperand = true;
+              OperandSinkingCost +=
+                  PendingExtracts[PendingIt->second].UnscaledExtraCost *
+                  (OperandDefScale - OperandExtractScale);
+            } else if (auto FoldIt = ScalarToFoldableIdx.find(V);
+                       FoldIt != ScalarToFoldableIdx.end()) {
+              if (HasLoopScaling &&
+                  (OperandDefScale > ExtractScale ||
+                   OperandDefScale >
+                       GetBlockScale(
+                           V, cast<Instruction>(OperandEU.User)->getParent())))
+                HasSunkOperand = true;
+              OperandSinkingCost +=
+                  FoldableInserts[FoldIt->second].UnscaledExtraCost *
+                  OperandDefScale;
+            }
+          }
+        };
+        CollectOperandSinking(Inst);
+        if (CastOperand)
+          CollectOperandSinking(CastOperand);
+
+        auto IsLoopPhiWithInLoopVecOp = [&](Instruction *I) {
+          if (!isa<PHINode>(I))
+            return false;
+          const BasicBlock *PhiBB = I->getParent();
+          const Loop *PhiLoop = LI->getLoopFor(PhiBB);
+          if (!PhiLoop || PhiLoop->getHeader() != PhiBB)
+            return false;
+          return any_of(I->operands(), [&](Value *V) {
+            if (isa<StructType>(V->getType()) ||
+                ExternalUsesAsOriginalScalar.contains(V) ||
+                !ValueToExtUses->contains(V))
+              return false;
+            auto *OpI = dyn_cast<Instruction>(V);
+            return OpI && PhiLoop->contains(OpI->getParent());
+          });
+        };
+        InstructionCost ScaledCastOpCost = CastOpCost * CastOpScale;
+        InstructionCost ScaledScalarCost =
+            ScaledInstCost + ScaledCastOpCost + OperandSinkingCost;
+        const bool IsLoopPhiWithVecOp =
+            IsLoopPhiWithInLoopVecOp(Inst) ||
+            (CastOperand && IsLoopPhiWithInLoopVecOp(CastOperand));
+        const bool SinksIntoLoop = InstScale > ExtractScale ||
+                                   CastOpScale > ExtractScale || HasSunkOperand;
+        bool KeepScalar = !IsLoopPhiWithVecOp &&
+                          (SinksIntoLoop ? ScaledScalarCost < ScaledExtraCost
+                                         : ScaledScalarCost <= ScaledExtraCost);
         // Try to keep original scalar if the user is the phi node from the same
         // block as the root phis, currently vectorized. It allows to keep
         // better ordering info of PHIs, being vectorized currently.
         bool IsProfitablePHIUser =
-            (KeepScalar || (ScalarCost - ExtraCost <= TTI::TCC_Basic &&
-                            VectorizableTree.front()->Scalars.size() > 2)) &&
+            !IsLoopPhiWithVecOp && !SinksIntoLoop &&
+            (KeepScalar ||
+             (ScaledScalarCost - ScaledExtraCost <=
+                  InstructionCost(TTI::TCC_Basic) * ExtractScale &&
+              VectorizableTree.front()->Scalars.size() > 2)) &&
             VectorizableTree.front()->hasState() &&
             VectorizableTree.front()->getOpcode() == Instruction::PHI &&
             !Inst->hasNUsesOrMore(UsesLimit) &&
@@ -20385,8 +20627,11 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
             }) <= 2;
         if (IsProfitablePHIUser) {
           KeepScalar = true;
-        } else if (KeepScalar && ScalarCost != TTI::TCC_Free &&
-                   ExtraCost - ScalarCost <= TTI::TCC_Basic &&
+        } else if (KeepScalar &&
+                   (ScalarCost != TTI::TCC_Free ||
+                    CastOpCost != TTI::TCC_Free) &&
+                   ScaledExtraCost - ScaledScalarCost <=
+                       InstructionCost(TTI::TCC_Basic) * ExtractScale &&
                    (!GatheredLoadsEntriesFirst.has_value() ||
                     Entry->Idx < *GatheredLoadsEntriesFirst)) {
           unsigned ScalarUsesCount = count_if(Entry->Scalars, [&](Value *V) {
@@ -20406,37 +20651,29 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
         }
         if (KeepScalar) {
           ExternalUsesAsOriginalScalar.insert(EU.Scalar);
-          for (Value *V : Inst->operands()) {
-            // Struct operands cannot be rebuilt by the !User extraction
-            // path (it has no insertvalue chain), so leave their existing
-            // ExtractValueInst user in place.
-            if (isa<StructType>(V->getType()))
+          // Struct operands cannot be rebuilt by the !User extraction
+          // path (it has no insertvalue chain), so leave their existing
+          // ExtractValueInst user in place.
+          for (auto [ExtIdx, OperandDefScale] : OperandsToSink) {
+            ExternalUser &OperandEU = ExternalUses[ExtIdx];
+            // Replace all uses to avoid compiler crash.
+            OperandEU.User = nullptr;
+            NullptrUserScalars.insert(OperandEU.Scalar);
+            if (!HasLoopScaling)
               continue;
-            auto It = ValueToExtUses->find(V);
-            if (It != ValueToExtUses->end()) {
-              // Replace all uses to avoid compiler crash.
-              ExternalUses[It->second].User = nullptr;
+            auto ChargedIt = ScalarToChargedExtract.find(OperandEU.Scalar);
+            if (ChargedIt != ScalarToChargedExtract.end() &&
+                OperandDefScale > ChargedIt->second.second) {
+              ExtractCost += ChargedIt->second.first *
+                             (OperandDefScale - ChargedIt->second.second);
+              ChargedIt->second.second = OperandDefScale;
             }
           }
-          ExtraCost = ScalarCost;
+          ExtraCost = ScaledInstCost + ScaledCastOpCost;
           if (!IsPhiInLoop(EU))
             ExtractsCount[Entry].insert(Inst);
-          if (CanBeUsedAsScalarCast) {
-            ScalarOpsFromCasts.insert(Inst->getOperand(0));
-            // Update the users of the operands of the cast operand to avoid
-            // compiler crash.
-            if (auto *IOp = dyn_cast<Instruction>(Inst->getOperand(0))) {
-              for (Value *V : IOp->operands()) {
-                if (isa<StructType>(V->getType()))
-                  continue;
-                auto It = ValueToExtUses->find(V);
-                if (It != ValueToExtUses->end()) {
-                  // Replace all uses to avoid compiler crash.
-                  ExternalUses[It->second].User = nullptr;
-                }
-              }
-            }
-          }
+          if (CastOperand)
+            ScalarOpsFromCasts.insert(CastOperand);
         }
       }
     }
@@ -20444,11 +20681,12 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
     // Scale the extract cost by the execution frequency of the block where
     // codegen will place the extractelement. That block is the nearest common
     // dominator of all effective use sites (precomputed in ScalarToExtractBlock
-    // above), which is order-independent. For scalars kept as originals the
-    // existing ScaleCost path (user-block based) remains correct, since the
-    // scalar instruction executes at its definition site's frequency.
+    // above), which is order-independent. For scalars kept as originals,
+    // ExtraCost is already scaled to each instruction's definition loop above.
     if (!ExternalUsesAsOriginalScalar.contains(EU.Scalar)) {
-      if (ExtraCost.isValid() && ExtraCost != 0) {
+      InstructionCost UnscaledExtraCost = ExtraCost;
+      uint64_t AppliedScale = 1;
+      if (HasLoopScaling && ExtraCost.isValid() && ExtraCost != 0) {
         if (!EU.User) {
           // No external user instruction is recorded (User == nullptr): the
           // scalar stays live in vectorized instructions or is used as an
@@ -20458,25 +20696,95 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
           // (in the entry's block) and replaces the scalar uses with it, so
           // scale by the entry block's execution frequency to match that
           // placement.
-          ExtraCost = ScaleCost(ExtraCost, *Entry, EU.Scalar, /*U=*/nullptr);
+          AppliedScale = GetScale(*Entry, EU.Scalar);
+          ExtraCost *= AppliedScale;
         } else {
-          BasicBlock *ExtractBB = ScalarToExtractBlock.lookup(EU.Scalar);
-          if (const Loop *L = ExtractBB ? LI->getLoopFor(ExtractBB) : nullptr) {
-            uint64_t Scale = getLoopNestScale(
-                findInnermostNonInvariantLoop(L, ArrayRef<Value *>(EU.Scalar)));
-            LLVM_DEBUG(dbgs()
-                       << "SLP: Extract scale " << Scale << " (NCD block) for "
-                       << EU.Scalar->getNameOrAsOperand() << "\n");
-            ExtraCost *= Scale;
+          AppliedScale = GetExtractBlockScale(EU.Scalar);
+          if (AppliedScale > 1) {
+            LLVM_DEBUG(dbgs() << "SLP: Extract scale " << AppliedScale
+                              << " (NCD block) for "
+                              << EU.Scalar->getNameOrAsOperand() << "\n");
+            ExtraCost *= AppliedScale;
           }
         }
       }
-    } else {
-      ExtraCost = ScaleCost(ExtraCost, *Entry, EU.Scalar,
-                            cast_or_null<Instruction>(EU.User));
+      if (HasLoopScaling && PE.IsNonStruct && UnscaledExtraCost.isValid() &&
+          UnscaledExtraCost != 0)
+        ScalarToChargedExtract.try_emplace(EU.Scalar, UnscaledExtraCost,
+                                           AppliedScale);
     }
 
     ExtractCost += ExtraCost;
+  }
+  for (const FoldableInsert &FI : FoldableInserts) {
+    ExternalUser &EU = ExternalUses[FI.ExtIdx];
+    if (!EU.User || NullptrUserScalars.contains(EU.Scalar)) {
+      if (!ExternalUsesAsOriginalScalar.contains(EU.Scalar) &&
+          ExtractCostCalculated
+              .insert(std::make_pair(EU.Scalar, SmallVector<unsigned, 1>()))
+              .second)
+        ExtractCost += HasLoopScaling
+                           ? FI.UnscaledExtraCost * GetScale(EU.E, EU.Scalar)
+                           : FI.UnscaledExtraCost;
+      continue;
+    }
+    auto *VU = cast<InsertElementInst>(EU.User);
+    if (!UsedInserts.insert(VU).second)
+      continue;
+    auto *FTy = cast<FixedVectorType>(VU->getType());
+    const TreeEntry *ScalarTE = &EU.E;
+    auto *It =
+        find_if(ShuffledInserts,
+                [this, VU](const ShuffledInsertData<const TreeEntry *> &Data) {
+                  // Checks if 2 insertelements are from the same buildvector.
+                  InsertElementInst *VecInsert = Data.InsertElements.front();
+                  return areTwoInsertFromSameBuildVector(
+                      VU, VecInsert, [this](InsertElementInst *II) -> Value * {
+                        Value *Op0 = II->getOperand(0);
+                        if (isVectorized(II) && !isVectorized(Op0))
+                          return nullptr;
+                        return Op0;
+                      });
+                });
+    int VecId = -1;
+    if (It == ShuffledInserts.end()) {
+      auto &Data = ShuffledInserts.emplace_back();
+      Data.InsertElements.emplace_back(VU);
+      DemandedElts.push_back(APInt::getZero(FTy->getNumElements()));
+      VecId = ShuffledInserts.size() - 1;
+      auto BWIt = MinBWs.find(ScalarTE);
+      if (BWIt != MinBWs.end() &&
+          VectorCasts.insert(std::make_pair(ScalarTE, FTy->getElementType()))
+              .second) {
+        unsigned BWSz = BWIt->second.first;
+        unsigned DstBWSz = DL->getTypeSizeInBits(FTy->getElementType());
+        unsigned VecOpcode;
+        if (DstBWSz < BWSz)
+          VecOpcode = Instruction::Trunc;
+        else
+          VecOpcode =
+              BWIt->second.second ? Instruction::SExt : Instruction::ZExt;
+        InstructionCost C = TTI->getCastInstrCost(
+            VecOpcode, FTy,
+            getWidenedType(IntegerType::get(FTy->getContext(), BWSz),
+                           FTy->getNumElements()),
+            TTI::CastContextHint::None, CostKind);
+        LLVM_DEBUG(dbgs() << "SLP: Adding cost " << C
+                          << " for extending externally used vector with "
+                             "non-equal minimum bitwidth.\n");
+        Cost += C;
+      }
+    } else {
+      if (isFirstInsertElement(VU, It->InsertElements.front()))
+        It->InsertElements.front() = VU;
+      VecId = std::distance(ShuffledInserts.begin(), It);
+    }
+    int InIdx = FI.InsertIdx;
+    SmallVectorImpl<int> &Mask = ShuffledInserts[VecId].ValueMasks[ScalarTE];
+    if (Mask.empty())
+      Mask.assign(FTy->getNumElements(), PoisonMaskElem);
+    Mask[InIdx] = EU.Lane;
+    DemandedElts[VecId].setBit(InIdx);
   }
   // Charge the pointer-chain cost difference once when every escaped scalar
   // is used only to drive an address computation (see the detection loop
@@ -20505,17 +20813,9 @@ InstructionCost BoUpSLP::getTreeCost(InstructionCost TreeCost,
   // instead of extractelement.
   for (Value *V : ScalarOpsFromCasts) {
     ExternalUsesAsOriginalScalar.insert(V);
-    if (ArrayRef<TreeEntry *> TEs = getTreeEntries(V); !TEs.empty()) {
-      const auto *It = find_if_not(TEs, [&](TreeEntry *TE) {
-        return TransformedToGatherNodes.contains(TE) ||
-               DeletedNodes.contains(TE);
-      });
-      if (It != TEs.end()) {
-        const TreeEntry *UserTE = *It;
-        ExternalUses.emplace_back(V, nullptr, *UserTE,
-                                  UserTE->findLaneForValue(V));
-      }
-    }
+    if (const TreeEntry *UserTE = FindLiveTreeEntry(V))
+      ExternalUses.emplace_back(V, nullptr, *UserTE,
+                                UserTE->findLaneForValue(V));
   }
   // Add reduced value cost, if resized.
   if (!VectorizedVals.empty()) {
